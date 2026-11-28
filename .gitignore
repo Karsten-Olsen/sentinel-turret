@@ -1,0 +1,43 @@
+# Cross-OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/.ropeproject
+
+# C++ / CMake
+build/
+cmake-build-*/
+*.o
+*.obj
+*.so
+*.dylib
+*.dll
+*.exe
+
+# Python / Virtual Environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# PlatformIO / Embedded
+.pio/
+.pioenvs/
+.piolibdeps/
+
+# Data, Weights & Raw Recordings (keep repo fast)
+data/raw/
+data/runs/
+*.onnx
+*.pt
+*.pth
+*.mp4
+*.avi
+*.bag
+!assets/*.gif
+!assets/*.png

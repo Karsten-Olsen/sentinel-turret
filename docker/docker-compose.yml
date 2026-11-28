@@ -1,0 +1,7 @@
+services:
+  sentinel-ai:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: sentinel-ai
+    restart: "no"
