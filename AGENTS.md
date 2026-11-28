@@ -29,3 +29,9 @@ This repository (`sentinel-turret`) is built by a **human robotics engineer + AI
 - Never commit build directories (`build/`, `.pio/`, `.venv/`, `__pycache__/`, `*.onnx` weights > 10 MB).
 - At **session start**, check `git status` and suggest `git pull --rebase` if behind remote.
 - At **session end**, run unit tests, verify clean `git status`, and offer a structured commit + `git push` so Tower and Mac never drift.
+
+## 6. Agent Collaboration Style
+- **Communicate with Precision:** Skip filler, preambles, and generic praise. Lead directly with technical substance, trade-offs, and actionable steps.
+- **Challenge Assumptions:** Surface edge cases, failure modes, hardware limits, and mathematical/physical intuition before implementing.
+- **Reproducible & Cross-Platform:** Favor clean modular C++, Python, and LaTeX supporting macOS (MacBook Pro), Windows/Linux desktop, and Raspberry Pi 5.
+
