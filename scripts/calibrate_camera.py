@@ -137,7 +137,10 @@ def main() -> None:
     per_view_errs: list[tuple[float, str]] = []
     for obj, img, rvec, tvec, name in zip(obj_points, img_points, rvecs, tvecs, used_files):
         proj, _ = cv2.projectPoints(obj, rvec, tvec, camera_matrix, dist_coeffs)
-        err = float(cv2.norm(img, proj, cv2.NORM_L2) / math.sqrt(len(proj)))
+        diff = np.asarray(img, dtype=np.float64).reshape(-1, 2) - np.asarray(
+            proj, dtype=np.float64
+        ).reshape(-1, 2)
+        err = float(np.sqrt(np.mean(np.sum(diff * diff, axis=1))))
         per_view_errs.append((err, name))
     per_view_errs.sort(reverse=True)
 
