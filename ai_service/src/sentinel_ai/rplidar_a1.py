@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import statistics
 import time
 from collections import deque
@@ -124,11 +125,9 @@ class RplidarReader:
 
     def close(self) -> None:
         if self._ser is not None:
-            try:
+            with contextlib.suppress(OSError):
                 self._ser.write(CMD_STOP)
                 time.sleep(0.02)
-            except Exception:
-                pass
             try:
                 self._ser.close()
             finally:

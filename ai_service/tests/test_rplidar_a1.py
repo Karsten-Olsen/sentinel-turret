@@ -16,10 +16,10 @@ def _encode_node(new_scan: bool, quality: int, angle_deg: float, distance_m: flo
     s = 1 if new_scan else 0
     inv_s = 1 - s
     b0 = ((quality & 0x3F) << 2) | (inv_s << 1) | s
-    angle_q6 = int(round(angle_deg * 64.0))
+    angle_q6 = round(angle_deg * 64.0)
     b1 = ((angle_q6 & 0x7F) << 1) | 0x01
     b2 = (angle_q6 >> 7) & 0xFF
-    dist_q2 = int(round(distance_m * 1000.0 * 4.0))
+    dist_q2 = round(distance_m * 1000.0 * 4.0)
     b3 = dist_q2 & 0xFF
     b4 = (dist_q2 >> 8) & 0xFF
     return bytes([b0, b1, b2, b3, b4])

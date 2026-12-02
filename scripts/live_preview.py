@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Headless MJPEG camera preview, focus calibration, and RPLIDAR A1 HUD server.
 
 Run on Raspberry Pi 5 and open http://turret.local:8000 from your Tower or Mac.
@@ -24,7 +23,7 @@ AI_SRC = REPO_ROOT / "ai_service" / "src"
 if str(AI_SRC) not in sys.path:
     sys.path.insert(0, str(AI_SRC))
 
-from sentinel_ai.rplidar_a1 import RplidarReader, sector_median_distance_m  # noqa: E402
+from sentinel_ai.rplidar_a1 import RplidarReader, sector_median_distance_m
 
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
@@ -92,19 +91,25 @@ HTML_PAGE = """<!DOCTYPE html>
 
 
 def apply_v4l2_controls(device: str, focus_absolute: int) -> None:
-    """Lock C922 autofocus and dynamic framerate off for deterministic geometry & timing."""
+    """Lock C922 autofocus and dynamic framerate off using two separate ioctls.
+
+    UVC webcams (such as Logitech C922) keep `focus_absolute` inactive until
+    `focus_automatic_continuous=0` completes, so the two commands must be split.
+    """
     if shutil.which("v4l2-ctl") is None:
         return
-    controls = (
-        f"focus_automatic_continuous=0,focus_absolute={focus_absolute},"
-        "exposure_dynamic_framerate=0"
-    )
-    subprocess.run(
-        ["v4l2-ctl", "-d", device, "-c", controls],
-        check=False,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    for ctrl in (
+        "focus_automatic_continuous=0,exposure_dynamic_framerate=0",
+        f"focus_absolute={focus_absolute}",
+    ):
+        res = subprocess.run(
+            ["v4l2-ctl", "-d", device, "-c", ctrl],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0 and res.stderr.strip():
+            print(f"[v4l2] {ctrl} -> {res.stderr.strip()}", file=sys.stderr)
 
 
 class PreviewState:
@@ -136,12 +141,18 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
         raise RuntimeError(f"Failed to open camera device: {state.device}")
 
     frame_times: list[float] = []
+    controls_reapplied = False
     try:
         while not state.stop_event.is_set():
             ok, frame = cap.read()
             if not ok:
                 time.sleep(0.02)
                 continue
+            if not controls_reapplied:
+                with state.lock:
+                    init_focus = state.focus
+                apply_v4l2_controls(state.device, init_focus)
+                controls_reapplied = True
             now = time.monotonic()
             frame_times.append(now)
             frame_times = [t for t in frame_times if now - t <= 1.0]
@@ -185,7 +196,7 @@ def lidar_worker(state: PreviewState, port: str) -> None:
     try:
         reader = RplidarReader(port)
         reader.open()
-    except Exception as exc:
+    except (ImportError, OSError, RuntimeError) as exc:
         print(f"[lidar] Disabled ({exc})", file=sys.stderr)
         return
 
@@ -337,6 +348,7 @@ def main() -> None:
     )
     cam_t.start()
 
+    lidar_t: threading.Thread | None = None
     if not args.no_lidar and Path(args.lidar_port).exists():
         lidar_t = threading.Thread(target=lidar_worker, args=(state, args.lidar_port), daemon=True)
         lidar_t.start()
@@ -350,6 +362,9 @@ def main() -> None:
     finally:
         state.stop_event.set()
         server.server_close()
+        cam_t.join(timeout=2.0)
+        if lidar_t is not None:
+            lidar_t.join(timeout=2.0)
 
 
 if __name__ == "__main__":
