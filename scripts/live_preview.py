@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import shutil
 import subprocess
 import sys
@@ -42,6 +43,8 @@ HTML_PAGE = """<!DOCTYPE html>
     button { background: #2563eb; color: #fff; border: none; padding: 8px 14px; border-radius: 6px;
              font-weight: 600; cursor: pointer; }
     button:hover { background: #1d4ed8; }
+    button.track-on { background: #16a34a; }
+    button.track-on:hover { background: #15803d; }
     label { font-size: 13px; display: flex; align-items: center; gap: 8px; }
     .mono { font-family: ui-monospace, monospace; font-size: 13px; color: #93c5fd; }
   </style>
@@ -80,10 +83,47 @@ HTML_PAGE = """<!DOCTYPE html>
       </label>
       <span id="mcuStatus" class="mono">MCU: ...</span>
     </div>
+    <div class="controls">
+      <button id="trackBtn" type="button" onclick="toggleTrack()">Face Track: OFF</button>
+      <label>
+        <input id="flipPan" type="checkbox" onchange="updateTrackCfg()" />
+        Flip Pan
+      </label>
+      <label>
+        <input id="flipTilt" type="checkbox" onchange="updateTrackCfg()" />
+        Flip Tilt
+      </label>
+      <span id="trackStatus" class="mono">Idle</span>
+    </div>
   </div>
   <script>
     let lastServoSend = 0;
+    let faceTrackOn = false;
+    async function toggleTrack() {
+      faceTrackOn = !faceTrackOn;
+      await updateTrackCfg();
+    }
+    async function updateTrackCfg() {
+      const fp = document.getElementById('flipPan').checked ? 1 : 0;
+      const ft = document.getElementById('flipTilt').checked ? 1 : 0;
+      const en = faceTrackOn ? 1 : 0;
+      const r = await fetch(`/track?enable=${en}&flip_pan=${fp}&flip_tilt=${ft}`, { method: 'POST' });
+      const d = await r.json();
+      syncTrackUi(d.face_track, d.face_locked);
+    }
+    function syncTrackUi(enabled, locked) {
+      faceTrackOn = enabled;
+      const btn = document.getElementById('trackBtn');
+      btn.textContent = enabled ? 'Face Track: ON' : 'Face Track: OFF';
+      btn.className = enabled ? 'track-on' : '';
+      document.getElementById('trackStatus').textContent =
+        !enabled ? 'Idle' : (locked ? 'FACE LOCKED' : 'Searching for face...');
+    }
     function onServoSlide() {
+      if (faceTrackOn) {
+        faceTrackOn = false;
+        updateTrackCfg();
+      }
       document.getElementById('panVal').textContent = document.getElementById('panSlider').value + '°';
       document.getElementById('tiltVal').textContent = document.getElementById('tiltSlider').value + '°';
       sendServo(false);
@@ -99,6 +139,10 @@ HTML_PAGE = """<!DOCTYPE html>
       document.getElementById('mcuStatus').textContent = d.connected ? `MCU: P${d.pan.toFixed(0)}° T${d.tilt.toFixed(0)}°` : 'MCU: disconnected';
     }
     async function homeServos() {
+      if (faceTrackOn) {
+        faceTrackOn = false;
+        await updateTrackCfg();
+      }
       document.getElementById('panSlider').value = 90;
       document.getElementById('tiltSlider').value = 90;
       document.getElementById('panVal').textContent = '90°';
@@ -124,6 +168,13 @@ HTML_PAGE = """<!DOCTYPE html>
           `FPS: ${d.fps.toFixed(1)} | Focus: ${d.focus} | LiDAR front: ${z} (${d.lidar_pts_s} pts/s)`;
         document.getElementById('mcuStatus').textContent =
           d.mcu_connected ? `MCU: P${d.pan_deg.toFixed(0)}° T${d.tilt_deg.toFixed(0)}°` : 'MCU: disconnected';
+        syncTrackUi(d.face_track, d.face_locked);
+        if (d.face_track) {
+          document.getElementById('panSlider').value = Math.round(d.pan_deg);
+          document.getElementById('tiltSlider').value = Math.round(d.tilt_deg);
+          document.getElementById('panVal').textContent = Math.round(d.pan_deg) + '°';
+          document.getElementById('tiltVal').textContent = Math.round(d.tilt_deg) + '°';
+        }
       } catch (_) {}
     }
     setInterval(pollStatus, 500);
@@ -161,6 +212,32 @@ PAN_MAX_DEG = 160.0
 TILT_MIN_DEG = 40.0
 TILT_MAX_DEG = 140.0
 
+# Calibrated Logitech C922 intrinsics at 640x480 (0.1567 px RMS).
+C922_FX_640 = 702.58
+C922_FY_640 = 702.15
+C922_CX_640 = 310.65
+C922_CY_640 = 236.88
+
+# Verified turret control signs:
+#   Pan 90 -> 110 points left  => target right (+err_pan) decreases pan angle (-1.0)
+#   Tilt 90 -> 110 looks down  => target down (+err_tilt) increases tilt angle (+1.0)
+DEFAULT_PAN_SIGN = -1.0
+DEFAULT_TILT_SIGN = 1.0
+
+
+def resolve_mcu_port(requested: str) -> str | None:
+    """Auto-detect ESP32-S3 / Arduino serial device across ttyACM0/ttyACM1 re-enumerations."""
+    if requested != "auto":
+        return requested if Path(requested).exists() else None
+    by_id = Path("/dev/serial/by-id")
+    if by_id.exists():
+        for candidate in sorted(by_id.glob("*1a86*")):
+            return str(candidate)
+    for dev in ("/dev/ttyACM0", "/dev/ttyACM1", "/dev/ttyACM2"):
+        if Path(dev).exists():
+            return dev
+    return None
+
 
 class PreviewState:
     def __init__(self, device: str, focus: int, save_dir: Path) -> None:
@@ -172,6 +249,10 @@ class PreviewState:
         self.mcu_ser = None
         self.pan_deg: float = 90.0
         self.tilt_deg: float = 90.0
+        self.face_track: bool = False
+        self.face_locked: bool = False
+        self.flip_pan: bool = False
+        self.flip_tilt: bool = False
         self.raw_frame = None
         self.jpeg_bytes: bytes = b""
         self.fps: float = 0.0
@@ -248,8 +329,19 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
     if not cap.isOpened():
         raise RuntimeError(f"Failed to open camera device: {state.device}")
 
+    cascade_path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
+    face_cascade = cv2.CascadeClassifier(str(cascade_path))
+    has_cascade = not face_cascade.empty()
+
     frame_times: list[float] = []
     controls_reapplied = False
+    frame_idx = 0
+    last_bbox: tuple[int, int, int, int] | None = None
+    last_face_seen = 0.0
+    smooth_u: float | None = None
+    smooth_v: float | None = None
+    last_track_cmd = 0.0
+
     try:
         while not state.stop_event.is_set():
             ok, frame = cap.read()
@@ -262,15 +354,90 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
                 apply_v4l2_controls(state.device, init_focus)
                 controls_reapplied = True
             now = time.monotonic()
+            frame_idx += 1
             frame_times.append(now)
             frame_times = [t for t in frame_times if now - t <= 1.0]
             cur_fps = float(len(frame_times))
 
             overlay = frame.copy()
             h, w = overlay.shape[:2]
+            scale_x = w / 640.0
+            scale_y = h / 480.0
+            cx = C922_CX_640 * scale_x
+            cy = C922_CY_640 * scale_y
+            fx = C922_FX_640 * scale_x
+            fy = C922_FY_640 * scale_y
+
+            with state.lock:
+                track_on = state.face_track
+                flip_pan = state.flip_pan
+                flip_tilt = state.flip_tilt
+
+            if track_on and has_cascade:
+                if frame_idx % 2 == 0:
+                    small = cv2.resize(frame, (w // 2, h // 2))
+                    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+                    gray = cv2.equalizeHist(gray)
+                    faces = face_cascade.detectMultiScale(
+                        gray, scaleFactor=1.15, minNeighbors=4, minSize=(28, 28)
+                    )
+                    if len(faces) > 0:
+                        bx, by, bw, bh = max(faces, key=lambda r: int(r[2]) * int(r[3]))
+                        last_bbox = (int(bx * 2), int(by * 2), int(bw * 2), int(bh * 2))
+                        last_face_seen = now
+                        u_raw = last_bbox[0] + 0.5 * last_bbox[2]
+                        v_raw = last_bbox[1] + 0.45 * last_bbox[3]
+                        if smooth_u is None or smooth_v is None:
+                            smooth_u, smooth_v = u_raw, v_raw
+                        else:
+                            smooth_u = 0.55 * u_raw + 0.45 * smooth_u
+                            smooth_v = 0.55 * v_raw + 0.45 * smooth_v
+
+                locked = (
+                    last_bbox is not None
+                    and (now - last_face_seen) < 0.45
+                    and smooth_u is not None
+                    and smooth_v is not None
+                )
+                with state.lock:
+                    state.face_locked = locked
+
+                if locked and smooth_u is not None and smooth_v is not None:
+                    bx, by, bw, bh = last_bbox  # type: ignore[misc]
+                    cv2.rectangle(overlay, (bx, by), (bx + bw, by + bh), (255, 220, 0), 2)
+                    cv2.line(
+                        overlay,
+                        (round(cx), round(cy)),
+                        (round(smooth_u), round(smooth_v)),
+                        (0, 255, 255),
+                        1,
+                        cv2.LINE_AA,
+                    )
+                    if now - last_track_cmd >= 0.065:
+                        last_track_cmd = now
+                        err_pan_deg = math.degrees(math.atan2(smooth_u - cx, fx))
+                        err_tilt_deg = math.degrees(math.atan2(smooth_v - cy, fy))
+                        pan_sign = -DEFAULT_PAN_SIGN if flip_pan else DEFAULT_PAN_SIGN
+                        tilt_sign = -DEFAULT_TILT_SIGN if flip_tilt else DEFAULT_TILT_SIGN
+                        d_pan = 0.0 if abs(err_pan_deg) < 1.2 else max(-2.8, min(2.8, 0.28 * err_pan_deg))
+                        d_tilt = 0.0 if abs(err_tilt_deg) < 1.2 else max(-2.8, min(2.8, 0.28 * err_tilt_deg))
+                        if d_pan != 0.0 or d_tilt != 0.0:
+                            with state.lock:
+                                cur_p, cur_t = state.pan_deg, state.tilt_deg
+                            state.send_servo(cur_p + pan_sign * d_pan, cur_t + tilt_sign * d_tilt)
+                else:
+                    smooth_u = None
+                    smooth_v = None
+            else:
+                last_bbox = None
+                smooth_u = None
+                smooth_v = None
+                with state.lock:
+                    state.face_locked = False
+
             cv2.drawMarker(
                 overlay,
-                (w // 2, h // 2),
+                (round(cx), round(cy)),
                 (0, 255, 0),
                 markerType=cv2.MARKER_CROSS,
                 markerSize=24,
@@ -356,6 +523,8 @@ def make_handler(state: PreviewState) -> type[BaseHTTPRequestHandler]:
                         "mcu_connected": state.mcu_ser is not None,
                         "pan_deg": state.pan_deg,
                         "tilt_deg": state.tilt_deg,
+                        "face_track": state.face_track,
+                        "face_locked": state.face_locked,
                     }
                 body = json.dumps(payload).encode("utf-8")
                 self.send_response(HTTPStatus.OK)
@@ -443,8 +612,31 @@ def make_handler(state: PreviewState) -> type[BaseHTTPRequestHandler]:
                 return
 
             if parsed.path == "/home":
+                with state.lock:
+                    state.face_track = False
+                    state.face_locked = False
                 ok = state.home_servos()
                 body = json.dumps({"connected": ok, "pan": 90.0, "tilt": 90.0}).encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if parsed.path == "/track":
+                qs = parse_qs(parsed.query)
+                en = qs.get("enable", ["0"])[0] == "1"
+                fp = qs.get("flip_pan", ["0"])[0] == "1"
+                ft = qs.get("flip_tilt", ["0"])[0] == "1"
+                with state.lock:
+                    state.face_track = en
+                    state.flip_pan = fp
+                    state.flip_tilt = ft
+                    if not en:
+                        state.face_locked = False
+                    locked = state.face_locked
+                body = json.dumps({"face_track": en, "face_locked": locked}).encode("utf-8")
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -466,7 +658,11 @@ def main() -> None:
     parser.add_argument("--focus", type=int, default=0, help="Locked C922 focus_absolute (0-250)")
     parser.add_argument("--lidar-port", default="/dev/ttyUSB0", help="RPLIDAR A1 serial device")
     parser.add_argument("--no-lidar", action="store_true", help="Disable RPLIDAR A1 reader")
-    parser.add_argument("--mcu-port", default="/dev/ttyACM0", help="ESP32-S3 / Uno serial device")
+    parser.add_argument(
+        "--mcu-port",
+        default="auto",
+        help="ESP32-S3 / Uno serial device ('auto' checks /dev/serial/by-id and /dev/ttyACM*)",
+    )
     parser.add_argument("--no-mcu", action="store_true", help="Disable MCU servo control")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8000)
@@ -479,8 +675,12 @@ def main() -> None:
     args = parser.parse_args()
 
     state = PreviewState(device=args.device, focus=args.focus, save_dir=args.save_dir)
-    if not args.no_mcu and Path(args.mcu_port).exists():
-        state.connect_mcu(args.mcu_port)
+    if not args.no_mcu:
+        mcu_port = resolve_mcu_port(args.mcu_port)
+        if mcu_port is not None:
+            state.connect_mcu(mcu_port)
+        else:
+            print("[mcu] No MCU serial device found", file=sys.stderr)
 
     cam_t = threading.Thread(
         target=camera_worker, args=(state, args.width, args.height, args.fps), daemon=True
