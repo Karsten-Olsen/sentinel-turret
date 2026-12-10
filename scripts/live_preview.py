@@ -14,6 +14,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
+from collections.abc import Callable
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -316,6 +318,117 @@ class PreviewState:
                     self.mcu_ser = None
 
 
+YUNET_URL = (
+    "https://github.com/opencv/opencv_zoo/raw/main/models/"
+    "face_detection_yunet/face_detection_yunet_2023mar.onnx"
+)
+ULTRAFACE_URL = (
+    "https://github.com/Linzaer/Ultra-Light-Fast-Generic-Face-Detector-1MB/"
+    "raw/master/models/onnx/version-RFB-320.onnx"
+)
+
+
+def build_face_detector(
+    det_w: int, det_h: int, model_dir: Path
+) -> Callable[[object], list[tuple[int, int, int, int]]] | None:
+    """Build a fast face detector across OpenCV 5 (FaceDetectorYN / cv2.dnn) and OpenCV 4."""
+    import cv2  # type: ignore[import-not-found]
+    import numpy as np  # type: ignore[import-not-found]
+
+    # 1. OpenCV YuNet (FaceDetectorYN)
+    if hasattr(cv2, "FaceDetectorYN"):
+        onnx_path = model_dir / "face_detection_yunet_2023mar.onnx"
+        if not onnx_path.exists():
+            try:
+                onnx_path.parent.mkdir(parents=True, exist_ok=True)
+                print(f"[face] Downloading YuNet ONNX (227 KB) -> {onnx_path}")
+                urllib.request.urlretrieve(YUNET_URL, str(onnx_path))  # noqa: S310
+            except OSError as exc:
+                print(f"[face] YuNet download failed ({exc})", file=sys.stderr)
+        if onnx_path.exists():
+            try:
+                yunet = cv2.FaceDetectorYN.create(
+                    str(onnx_path), "", (det_w, det_h), 0.55, 0.3, 5000
+                )
+
+                def _detect_yunet(small_bgr: object) -> list[tuple[int, int, int, int]]:
+                    yunet.setInputSize((det_w, det_h))
+                    _, faces = yunet.detect(small_bgr)
+                    if faces is None:
+                        return []
+                    return [
+                        (int(row[0]), int(row[1]), int(row[2]), int(row[3])) for row in faces
+                    ]
+
+                print("[face] Using OpenCV YuNet ONNX face detector")
+                return _detect_yunet
+            except cv2.error as exc:
+                print(f"[face] FaceDetectorYN init failed ({exc})", file=sys.stderr)
+
+    # 2. Pure cv2.dnn UltraFace RFB-320 ONNX (works on OpenCV 5 builds without objdetect)
+    if hasattr(cv2, "dnn"):
+        uf_path = model_dir / "version-RFB-320.onnx"
+        if not uf_path.exists():
+            try:
+                uf_path.parent.mkdir(parents=True, exist_ok=True)
+                print(f"[face] Downloading UltraFace RFB-320 ONNX (1.2 MB) -> {uf_path}")
+                urllib.request.urlretrieve(ULTRAFACE_URL, str(uf_path))  # noqa: S310
+            except OSError as exc:
+                print(f"[face] UltraFace download failed ({exc})", file=sys.stderr)
+        if uf_path.exists():
+            try:
+                net = cv2.dnn.readNetFromONNX(str(uf_path))
+                out_names = list(net.getUnconnectedOutLayersNames())
+
+                def _detect_ultraface(small_bgr: object) -> list[tuple[int, int, int, int]]:
+                    inp = cv2.resize(small_bgr, (320, 240))
+                    blob = cv2.dnn.blobFromImage(
+                        inp, 1.0 / 128.0, (320, 240), (127.0, 127.0, 127.0), swapRB=True
+                    )
+                    net.setInput(blob)
+                    outs = net.forward(out_names)
+                    scores_arr = next(a for a in outs if a.shape[-1] == 2)
+                    boxes_arr = next(a for a in outs if a.shape[-1] == 4)
+                    probs = scores_arr[0, :, 1]
+                    mask = probs > 0.65
+                    if not np.any(mask):
+                        return []
+                    cand_boxes = boxes_arr[0, mask]
+                    cand_probs = probs[mask]
+                    best = int(np.argmax(cand_probs))
+                    x1, y1, x2, y2 = cand_boxes[best]
+                    bx = max(0, round(float(x1) * det_w))
+                    by = max(0, round(float(y1) * det_h))
+                    bw = max(1, round(float(x2 - x1) * det_w))
+                    bh = max(1, round(float(y2 - y1) * det_h))
+                    return [(bx, by, bw, bh)]
+
+                print("[face] Using OpenCV DNN UltraFace RFB-320 ONNX detector")
+                return _detect_ultraface
+            except cv2.error as exc:
+                print(f"[face] UltraFace DNN init failed ({exc})", file=sys.stderr)
+
+    # 3. Legacy OpenCV 4 Haar Cascade fallback
+    if hasattr(cv2, "CascadeClassifier") and hasattr(cv2, "data"):
+        cascade_path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
+        cascade = cv2.CascadeClassifier(str(cascade_path))
+        if not cascade.empty():
+
+            def _detect_haar(small_bgr: object) -> list[tuple[int, int, int, int]]:
+                gray = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY)
+                gray = cv2.equalizeHist(gray)
+                rects = cascade.detectMultiScale(
+                    gray, scaleFactor=1.15, minNeighbors=4, minSize=(28, 28)
+                )
+                return [(int(r[0]), int(r[1]), int(r[2]), int(r[3])) for r in rects]
+
+            print("[face] Using OpenCV Haar cascade face detector")
+            return _detect_haar
+
+    print("[face] No OpenCV face detector available", file=sys.stderr)
+    return None
+
+
 def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> None:
     import cv2  # type: ignore[import-not-found]
 
@@ -329,9 +442,9 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
     if not cap.isOpened():
         raise RuntimeError(f"Failed to open camera device: {state.device}")
 
-    cascade_path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
-    face_cascade = cv2.CascadeClassifier(str(cascade_path))
-    has_cascade = not face_cascade.empty()
+    det_w = max(160, width // 2)
+    det_h = max(120, height // 2)
+    detect_faces = build_face_detector(det_w, det_h, REPO_ROOT / "data" / "raw" / "models")
 
     frame_times: list[float] = []
     controls_reapplied = False
@@ -373,17 +486,20 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
                 flip_pan = state.flip_pan
                 flip_tilt = state.flip_tilt
 
-            if track_on and has_cascade:
+            if track_on and detect_faces is not None:
                 if frame_idx % 2 == 0:
-                    small = cv2.resize(frame, (w // 2, h // 2))
-                    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-                    gray = cv2.equalizeHist(gray)
-                    faces = face_cascade.detectMultiScale(
-                        gray, scaleFactor=1.15, minNeighbors=4, minSize=(28, 28)
-                    )
+                    small = cv2.resize(frame, (det_w, det_h))
+                    faces = detect_faces(small)
                     if len(faces) > 0:
-                        bx, by, bw, bh = max(faces, key=lambda r: int(r[2]) * int(r[3]))
-                        last_bbox = (int(bx * 2), int(by * 2), int(bw * 2), int(bh * 2))
+                        bx, by, bw, bh = max(faces, key=lambda r: r[2] * r[3])
+                        sx = w / det_w
+                        sy = h / det_h
+                        last_bbox = (
+                            round(bx * sx),
+                            round(by * sy),
+                            round(bw * sx),
+                            round(bh * sy),
+                        )
                         last_face_seen = now
                         u_raw = last_bbox[0] + 0.5 * last_bbox[2]
                         v_raw = last_bbox[1] + 0.45 * last_bbox[3]
