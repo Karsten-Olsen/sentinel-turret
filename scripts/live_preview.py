@@ -1,12 +1,12 @@
-"""Full-stack live MJPEG preview, Kalman + 100 Hz PID face tracker, and RANSAC LiDAR HUD.
+"""Full-stack live MJPEG preview, Kalman + 100 Hz PID tracker, 2D RANSAC Radar & Oscilloscope HUD.
 
-Run on Raspberry Pi 5 and open http://turret.local:8000 from your Tower or Mac.
-Wires together all 5 verified Sentinel-Turret modules:
+Run on Raspberry Pi 5 and open http://192.168.1.138:8000 from your Tower or Mac.
+Wires together all 5 verified Sentinel-Turret modules with live engineering visualizations:
   1. ONNX Runtime INT8 YuNet face detector + RuntimeMonitor drift guard (EXP-003)
   2. Calibrated Logitech C922 Brown-Conrady pinhole model (EXP-004)
-  3. World-frame 2D Constant-Velocity Kalman filter with occlusion coasting (EXP-002)
-  4. 1D RANSAC LiDAR sector depth fusion along live turret pan bearing (EXP-004)
-  5. 100 Hz ESP32-S3 closed-loop PID / Bang-Bang over Packed Binary CRC-8 (EXP-001 & EXP-005)
+  3. World-frame 2D Constant-Velocity Kalman filter with live q slider & oscilloscope (EXP-002)
+  4. 1D RANSAC LiDAR sector depth fusion + live 2D polar radar (inliers vs outliers) (EXP-004)
+  5. 100 Hz ESP32-S3 closed-loop PID / Bang-Bang over Packed Binary CRC-8 + live gains (EXP-001/005)
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 import urllib.request
+from collections import deque
 from collections.abc import Callable
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -40,6 +41,7 @@ from sentinel_ai.tracker_pipeline import (
     MODE_PID,
     CameraIntrinsics,
     KalmanFilter2D,
+    classify_lidar_radar_points,
     decode_tlm_stream,
     decode_yunet_ort,
     encode_cmd_binary,
@@ -50,101 +52,214 @@ HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>Sentinel Turret — Full-Stack Live HUD</title>
+  <title>Sentinel Turret — Engineering HUD</title>
   <style>
-    body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 16px; }
-    .wrap { max-width: 860px; margin: 0 auto; }
-    h1 { font-size: 18px; margin: 0 0 12px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    * { box-sizing: border-box; }
+    body { font-family: system-ui, sans-serif; background: #0b1120; color: #e2e8f0; margin: 0; padding: 14px; }
+    .wrap { max-width: 1220px; margin: 0 auto; }
+    h1 { font-size: 17px; margin: 0 0 10px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
     .badge { font-size: 12px; background: #1e293b; border: 1px solid #334155; padding: 4px 10px; border-radius: 999px; }
     .badge.warn { background: #7f1d1d; border-color: #ef4444; color: #fecaca; }
     .badge.ok { background: #14532d; border-color: #22c55e; color: #bbf7d0; }
-    img { width: 100%; border-radius: 8px; border: 1px solid #334155; background: #020617; display: block; }
-    .controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-top: 10px;
-                background: #1e293b; padding: 11px 13px; border-radius: 8px; border: 1px solid #334155; }
-    button { background: #2563eb; color: #fff; border: none; padding: 8px 13px; border-radius: 6px;
-             font-weight: 600; cursor: pointer; font-size: 13px; }
+    .grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(330px, 0.95fr); gap: 12px; align-items: start; }
+    @media (max-width: 960px) { .grid { grid-template-columns: 1fr; } }
+    .card { background: #131c31; border: 1px solid #26344d; border-radius: 9px; padding: 10px 12px; margin-bottom: 10px; }
+    .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.05em; color: #94a3b8;
+               margin: 0 0 8px; display: flex; justify-content: space-between; align-items: center; }
+    img.stream { width: 100%; border-radius: 8px; border: 1px solid #334155; background: #020617; display: block; }
+    canvas { width: 100%; display: block; border-radius: 6px; background: #060b16; border: 1px solid #1e293b; }
+    .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    button { background: #2563eb; color: #fff; border: none; padding: 7px 12px; border-radius: 6px;
+             font-weight: 600; cursor: pointer; font-size: 12.5px; }
     button:hover { background: #1d4ed8; }
     button.track-on { background: #16a34a; }
     button.track-on:hover { background: #15803d; }
     button.danger { background: #b91c1c; }
     button.danger:hover { background: #991b1b; }
-    select { background: #0f172a; color: #e2e8f0; border: 1px solid #475569; border-radius: 6px; padding: 6px 8px; font-size: 13px; }
-    label { font-size: 13px; display: flex; align-items: center; gap: 6px; }
-    .mono { font-family: ui-monospace, monospace; font-size: 12.5px; color: #93c5fd; }
-    .legend { font-size: 12px; color: #94a3b8; margin-top: 8px; display: flex; gap: 16px; flex-wrap: wrap; }
+    button.preset { background: #1e293b; border: 1px solid #3b4f70; color: #cbd5e1; padding: 5px 9px; font-size: 11.5px; }
+    button.preset:hover { background: #334155; color: #fff; }
+    select { background: #0f172a; color: #e2e8f0; border: 1px solid #475569; border-radius: 6px; padding: 5px 8px; font-size: 12.5px; }
+    label { font-size: 12.5px; display: flex; align-items: center; gap: 6px; }
+    .slider-row { display: grid; grid-template-columns: 92px 1fr 56px; align-items: center; gap: 8px; margin: 5px 0; font-size: 12.5px; }
+    input[type="range"] { width: 100%; accent-color: #38bdf8; }
+    .mono { font-family: ui-monospace, monospace; font-size: 12px; color: #93c5fd; }
+    .legend { font-size: 11.5px; color: #94a3b8; margin-top: 6px; display: flex; gap: 12px; flex-wrap: wrap; }
   </style>
 </head>
 <body>
   <div class="wrap">
     <h1>
-      <span>Sentinel Turret — Full-Stack Autonomous HUD</span>
+      <span>Sentinel Turret — Live Engineering Ground Station</span>
       <span id="telemetry" class="badge mono">connecting...</span>
     </h1>
-    <img src="/stream.mjpg" alt="Live camera stream" />
-    <div class="legend">
-      <span><b style="color:#facc15">Yellow box:</b> Raw AI face</span>
-      <span><b style="color:#4ade80">Green ring + arrow:</b> Kalman prediction &amp; velocity</span>
-      <span><b style="color:#38bdf8">Cyan tag:</b> 1D RANSAC LiDAR depth</span>
-    </div>
 
-    <div class="controls">
-      <button id="trackBtn" type="button" onclick="toggleTrack()">Face Track: OFF</button>
-      <label>
-        MCU Control:
-        <select id="ctrlMode" onchange="updateTrackCfg()">
-          <option value="pid" selected>PID 100 Hz (Binary CRC-8)</option>
-          <option value="bangbang">Bang-Bang 100 Hz (Hysteresis)</option>
-        </select>
-      </label>
-      <label>
-        <input id="kalmanOn" type="checkbox" checked onchange="updateTrackCfg()" />
-        Kalman Filter
-      </label>
-      <label>
-        <input id="flipPan" type="checkbox" onchange="updateTrackCfg()" />
-        Flip Pan
-      </label>
-      <label>
-        <input id="flipTilt" type="checkbox" onchange="updateTrackCfg()" />
-        Flip Tilt
-      </label>
-      <button type="button" class="danger" onclick="testWatchdog()">Test Watchdog (500ms)</button>
-      <span id="trackStatus" class="mono">Idle</span>
-    </div>
+    <div class="grid">
+      <!-- LEFT COLUMN: CAMERA + CONTROLS -->
+      <div>
+        <img class="stream" src="/stream.mjpg" alt="Live camera stream" />
+        <div class="legend" style="margin-bottom:10px;">
+          <span><b style="color:#facc15">Yellow box:</b> Raw AI face</span>
+          <span><b style="color:#4ade80">Green ring + arrow:</b> Kalman prediction &amp; speed</span>
+          <span><b style="color:#38bdf8">Cyan tag:</b> 1D RANSAC LiDAR depth</span>
+        </div>
 
-    <div class="controls">
-      <button type="button" onclick="homeServos()">HOME (90°, 90°)</button>
-      <label>
-        Pan (20°–160°):
-        <input id="panSlider" type="range" min="20" max="160" step="1" value="90"
-               oninput="onServoSlide()" onchange="sendServo(true)" />
-        <span id="panVal" class="mono">90°</span>
-      </label>
-      <label>
-        Tilt (40°–140°):
-        <input id="tiltSlider" type="range" min="40" max="140" step="1" value="90"
-               oninput="onServoSlide()" onchange="sendServo(true)" />
-        <span id="tiltVal" class="mono">90°</span>
-      </label>
-      <span id="mcuStatus" class="mono">MCU: ...</span>
-    </div>
+        <div class="card">
+          <div class="controls">
+            <button id="trackBtn" type="button" onclick="toggleTrack()">Face Track: OFF</button>
+            <label>
+              Control:
+              <select id="ctrlMode" onchange="updateTrackCfg()">
+                <option value="pid" selected>PID 100 Hz (Binary CRC-8)</option>
+                <option value="bangbang">Bang-Bang 100 Hz (Hysteresis)</option>
+              </select>
+            </label>
+            <label><input id="kalmanOn" type="checkbox" checked onchange="updateTrackCfg()" /> Kalman</label>
+            <label><input id="flipPan" type="checkbox" onchange="updateTrackCfg()" /> Flip Pan</label>
+            <label><input id="flipTilt" type="checkbox" onchange="updateTrackCfg()" /> Flip Tilt</label>
+            <button type="button" class="danger" onclick="testWatchdog()">Test Watchdog (500ms)</button>
+            <span id="trackStatus" class="mono">Idle</span>
+          </div>
+        </div>
 
-    <div class="controls">
-      <button type="button" onclick="captureFrame()">Capture Chessboard Frame</button>
-      <span id="capCount" class="mono">Saved: 0</span>
-      <label>
-        Focus (0=far, 250=near):
-        <input id="focusSlider" type="range" min="0" max="250" step="5" value="__FOCUS__"
-               oninput="document.getElementById('focusVal').textContent=this.value"
-               onchange="setFocus(this.value)" />
-        <span id="focusVal" class="mono">__FOCUS__</span>
-      </label>
-      <span id="aiBadge" class="badge mono">AI: ...</span>
+        <div class="card">
+          <div class="controls">
+            <button type="button" onclick="homeServos()">HOME (90°, 90°)</button>
+            <label>
+              Pan:
+              <input id="panSlider" type="range" min="20" max="160" step="1" value="90" style="width:120px"
+                     oninput="onServoSlide()" onchange="sendServo(true)" />
+              <span id="panVal" class="mono">90°</span>
+            </label>
+            <label>
+              Tilt:
+              <input id="tiltSlider" type="range" min="40" max="140" step="1" value="90" style="width:110px"
+                     oninput="onServoSlide()" onchange="sendServo(true)" />
+              <span id="tiltVal" class="mono">90°</span>
+            </label>
+            <span id="mcuStatus" class="mono">MCU: ...</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="controls">
+            <button type="button" onclick="captureFrame()">Capture Chessboard</button>
+            <span id="capCount" class="mono">Saved: 0</span>
+            <label>
+              Focus:
+              <input id="focusSlider" type="range" min="0" max="250" step="5" value="__FOCUS__" style="width:110px"
+                     oninput="document.getElementById('focusVal').textContent=this.value"
+                     onchange="setFocus(this.value)" />
+              <span id="focusVal" class="mono">__FOCUS__</span>
+            </label>
+            <span id="aiBadge" class="badge mono">AI: ...</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- RIGHT COLUMN: RADAR + OSCILLOSCOPE + LIVE TUNING LAB -->
+      <div>
+        <div class="card">
+          <h2>
+            <span>2D RPLIDAR A1 + RANSAC Radar</span>
+            <span id="radarInfo" class="mono">Z = n/a</span>
+          </h2>
+          <canvas id="radarCanvas" width="420" height="250"></canvas>
+          <div class="legend">
+            <span><b style="color:#4ade80">● Green:</b> RANSAC inliers (target)</span>
+            <span><b style="color:#f87171">● Red:</b> Rejected wall/clutter</span>
+            <span><b style="color:#38bdf8">▲ Cone:</b> Turret pan aim</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>
+            <span>Live Oscilloscope (4s Window)</span>
+            <span id="scopeInfo" class="mono">v_pan = 0.0°/s</span>
+          </h2>
+          <canvas id="scopeCanvas" width="420" height="165"></canvas>
+          <div class="legend">
+            <span><b style="color:#facc15">━ Raw AI err (°)</b></span>
+            <span><b style="color:#4ade80">━ Kalman err (°)</b></span>
+            <span><b style="color:#60a5fa">━ Turret Pan − 90°</b></span>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>
+            <span>Live Tuning Lab (Break It to Own It)</span>
+            <span id="gainsStatus" class="mono">Kp=175 Kd=10 q=4000</span>
+          </h2>
+          <div class="slider-row">
+            <span>PID Kp (speed)</span>
+            <input id="kpSlider" type="range" min="20" max="400" step="5" value="175"
+                   oninput="onGainInput()" onchange="pushGains()" />
+            <span id="kpVal" class="mono">175</span>
+          </div>
+          <div class="slider-row">
+            <span>PID Ki (steady)</span>
+            <input id="kiSlider" type="range" min="0" max="60" step="1" value="0"
+                   oninput="onGainInput()" onchange="pushGains()" />
+            <span id="kiVal" class="mono">0</span>
+          </div>
+          <div class="slider-row">
+            <span>PID Kd (brake)</span>
+            <input id="kdSlider" type="range" min="0" max="35" step="1" value="10"
+                   oninput="onGainInput()" onchange="pushGains()" />
+            <span id="kdVal" class="mono">10</span>
+          </div>
+          <div class="slider-row">
+            <span>Kalman q</span>
+            <input id="qSlider" type="range" min="1.3" max="4.9" step="0.05" value="3.60"
+                   oninput="onGainInput()" onchange="pushGains()" />
+            <span id="qVal" class="mono">4000</span>
+          </div>
+          <div class="controls" style="margin-top:8px;">
+            <button type="button" class="preset" onclick="applyPreset(175,0,10,4000)">Default Smooth</button>
+            <button type="button" class="preset" onclick="applyPreset(360,0,0,4000)">Lab: Overshoot!</button>
+            <button type="button" class="preset" onclick="applyPreset(175,0,10,40)">Lab: Laggy KF</button>
+            <button type="button" class="preset" onclick="applyPreset(175,0,10,60000)">Lab: Jittery KF</button>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
   <script>
     let lastServoSend = 0;
     let faceTrackOn = false;
+
+    function sliderToQ() {
+      const exp = parseFloat(document.getElementById('qSlider').value);
+      return Math.round(Math.pow(10, exp));
+    }
+    function onGainInput() {
+      const kp = document.getElementById('kpSlider').value;
+      const ki = document.getElementById('kiSlider').value;
+      const kd = document.getElementById('kdSlider').value;
+      const q = sliderToQ();
+      document.getElementById('kpVal').textContent = kp;
+      document.getElementById('kiVal').textContent = ki;
+      document.getElementById('kdVal').textContent = kd;
+      document.getElementById('qVal').textContent = q;
+    }
+    async function pushGains() {
+      const kp = document.getElementById('kpSlider').value;
+      const ki = document.getElementById('kiSlider').value;
+      const kd = document.getElementById('kdSlider').value;
+      const q = sliderToQ();
+      onGainInput();
+      const r = await fetch(`/gains?kp=${kp}&ki=${ki}&kd=${kd}&q=${q}`, { method: 'POST' });
+      const d = await r.json();
+      document.getElementById('gainsStatus').textContent =
+        `Kp=${d.kp.toFixed(0)} Ki=${d.ki.toFixed(0)} Kd=${d.kd.toFixed(0)} q=${Math.round(d.q)}`;
+    }
+    function applyPreset(kp, ki, kd, q) {
+      document.getElementById('kpSlider').value = kp;
+      document.getElementById('kiSlider').value = ki;
+      document.getElementById('kdSlider').value = kd;
+      document.getElementById('qSlider').value = Math.log10(q).toFixed(2);
+      pushGains();
+    }
+
     async function toggleTrack() {
       faceTrackOn = !faceTrackOn;
       await updateTrackCfg();
@@ -180,10 +295,7 @@ HTML_PAGE = """<!DOCTYPE html>
       }
     }
     function onServoSlide() {
-      if (faceTrackOn) {
-        faceTrackOn = false;
-        updateTrackCfg();
-      }
+      if (faceTrackOn) { faceTrackOn = false; updateTrackCfg(); }
       document.getElementById('panVal').textContent = document.getElementById('panSlider').value + '°';
       document.getElementById('tiltVal').textContent = document.getElementById('tiltSlider').value + '°';
       sendServo(false);
@@ -199,10 +311,7 @@ HTML_PAGE = """<!DOCTYPE html>
       document.getElementById('mcuStatus').textContent = d.connected ? `MCU: P${d.pan.toFixed(0)}° T${d.tilt.toFixed(0)}°` : 'MCU: disconnected';
     }
     async function homeServos() {
-      if (faceTrackOn) {
-        faceTrackOn = false;
-        await updateTrackCfg();
-      }
+      if (faceTrackOn) { faceTrackOn = false; await updateTrackCfg(); }
       document.getElementById('panSlider').value = 90;
       document.getElementById('tiltSlider').value = 90;
       document.getElementById('panVal').textContent = '90°';
@@ -219,6 +328,146 @@ HTML_PAGE = """<!DOCTYPE html>
     async function setFocus(val) {
       await fetch('/focus?val=' + encodeURIComponent(val), { method: 'POST' });
     }
+
+    function drawRadar(data) {
+      const cv = document.getElementById('radarCanvas');
+      const ctx = cv.getContext('2d');
+      const W = cv.width, H = cv.height;
+      ctx.clearRect(0, 0, W, H);
+      const cx = W * 0.5, cy = H * 0.62;
+      const maxR = 4.0;
+      const scale = Math.min(W * 0.45, H * 0.54) / maxR;
+
+      // Range rings (1m, 2m, 3m, 4m)
+      ctx.strokeStyle = '#1e293b';
+      ctx.lineWidth = 1;
+      ctx.fillStyle = '#475569';
+      ctx.font = '10px ui-monospace, monospace';
+      for (let m = 1; m <= 4; m++) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, m * scale, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.fillText(m + 'm', cx + 4, cy - m * scale + 10);
+      }
+      // Crosshair axes (0 deg = UP = front)
+      ctx.beginPath();
+      ctx.moveTo(cx - maxR * scale, cy); ctx.lineTo(cx + maxR * scale, cy);
+      ctx.moveTo(cx, cy - maxR * scale); ctx.lineTo(cx, cy + maxR * scale * 0.65);
+      ctx.stroke();
+
+      // Look-cone (+/- 8 deg around cone_deg; 0 deg = UP, +deg = clockwise/right)
+      const coneRad = (data.cone_deg - 90) * Math.PI / 180;
+      const halfCone = 8 * Math.PI / 180;
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.14)';
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.arc(cx, cy, maxR * scale, coneRad - halfCone, coneRad + halfCone);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+      ctx.stroke();
+
+      // Plot LiDAR points
+      const pts = data.radar || [];
+      for (let i = 0; i < pts.length; i++) {
+        const ang = (pts[i][0] - 90) * Math.PI / 180;
+        const dist = Math.min(maxR, pts[i][1]);
+        const cls = pts[i][2];
+        const px = cx + Math.cos(ang) * dist * scale;
+        const py = cy + Math.sin(ang) * dist * scale;
+        if (cls === 1) {
+          ctx.fillStyle = '#4ade80';
+          ctx.beginPath(); ctx.arc(px, py, 3.2, 0, Math.PI * 2); ctx.fill();
+        } else if (cls === 2) {
+          ctx.fillStyle = '#f87171';
+          ctx.beginPath(); ctx.arc(px, py, 3.0, 0, Math.PI * 2); ctx.fill();
+        } else {
+          ctx.fillStyle = 'rgba(148, 163, 184, 0.45)';
+          ctx.fillRect(px - 1, py - 1, 2.2, 2.2);
+        }
+      }
+
+      // RANSAC consensus arc marker
+      if (data.ransac_depth_m !== null && data.ransac_depth_m <= maxR) {
+        ctx.strokeStyle = '#4ade80';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.arc(cx, cy, data.ransac_depth_m * scale, coneRad - halfCone, coneRad + halfCone);
+        ctx.stroke();
+      }
+
+      // Turret origin dot
+      ctx.fillStyle = '#38bdf8';
+      ctx.beginPath(); ctx.arc(cx, cy, 4, 0, Math.PI * 2); ctx.fill();
+
+      document.getElementById('radarInfo').textContent =
+        data.ransac_depth_m !== null
+          ? `Z = ${data.ransac_depth_m.toFixed(2)}m (${data.ransac_inliers}/${data.ransac_total} inliers)`
+          : 'Z = n/a';
+    }
+
+    function drawScope(data) {
+      const cv = document.getElementById('scopeCanvas');
+      const ctx = cv.getContext('2d');
+      const W = cv.width, H = cv.height;
+      ctx.clearRect(0, 0, W, H);
+      const midY = H * 0.5;
+      const maxDeg = 35.0;
+      const yOf = (deg) => midY - Math.max(-1, Math.min(1, deg / maxDeg)) * (H * 0.42);
+
+      // Grid lines (+20, 0, -20 deg)
+      ctx.strokeStyle = '#1e293b';
+      ctx.lineWidth = 1;
+      ctx.fillStyle = '#64748b';
+      ctx.font = '10px ui-monospace, monospace';
+      for (const d of [-20, 0, 20]) {
+        const y = yOf(d);
+        ctx.beginPath();
+        if (d === 0) ctx.setLineDash([4, 4]); else ctx.setLineDash([]);
+        ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+        ctx.fillText((d > 0 ? '+' : '') + d + '°', 4, y - 2);
+      }
+      ctx.setLineDash([]);
+
+      const tr = data.trace || [];
+      if (tr.length < 2) return;
+      const tEnd = tr[tr.length - 1][0];
+      const windowS = 4.0;
+      const xOf = (t) => W - ((tEnd - t) / windowS) * W;
+
+      function plotSeries(idx, color, width, offset) {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = width;
+        ctx.beginPath();
+        let started = false;
+        for (let i = 0; i < tr.length; i++) {
+          const v = tr[i][idx];
+          if (v === null || v === undefined) { started = false; continue; }
+          const x = xOf(tr[i][0]);
+          const y = yOf(v + offset);
+          if (!started) { ctx.moveTo(x, y); started = true; } else { ctx.lineTo(x, y); }
+        }
+        ctx.stroke();
+      }
+
+      // Blue: turret pan - 90 deg, Yellow: raw AI err, Green: Kalman err
+      plotSeries(3, 'rgba(96, 165, 250, 0.75)', 1.5, -90.0);
+      plotSeries(1, 'rgba(250, 204, 21, 0.85)', 1.6, 0.0);
+      plotSeries(2, '#4ade80', 2.2, 0.0);
+
+      document.getElementById('scopeInfo').textContent =
+        `v_pan = ${data.kf_vx_deg_s.toFixed(1)}°/s | Pan = ${data.pan_deg.toFixed(1)}°`;
+    }
+
+    async function pollTelemetry() {
+      try {
+        const r = await fetch('/telemetry');
+        const d = await r.json();
+        drawRadar(d);
+        drawScope(d);
+      } catch (_) {}
+    }
+
     async function pollStatus() {
       try {
         const r = await fetch('/status');
@@ -243,7 +492,9 @@ HTML_PAGE = """<!DOCTYPE html>
       } catch (_) {}
     }
     setInterval(pollStatus, 350);
+    setInterval(pollTelemetry, 100);
     pollStatus();
+    pollTelemetry();
   </script>
 </body>
 </html>
@@ -254,16 +505,13 @@ PAN_MAX_DEG = 160.0
 TILT_MIN_DEG = 40.0
 TILT_MAX_DEG = 140.0
 
-# Verified hardware control signs (Dec 10 test):
-#   Pan 90 -> 110 points left  => target right (+err_pan) decreases pan angle (-1.0)
-#   Tilt 90 -> 110 looks down  => target down (+err_tilt) increases tilt angle (+1.0)
 DEFAULT_PAN_SIGN = -1.0
 DEFAULT_TILT_SIGN = 1.0
 
-# Live PID gains for the integrating servo plant (zero Ki avoids deadband creep on MG90S).
 LIVE_PID_KP = 175.0
 LIVE_PID_KI = 0.0
 LIVE_PID_KD = 10.0
+LIVE_KALMAN_Q = 4000.0
 
 YUNET_INT8_URL = (
     "https://github.com/opencv/opencv_zoo/raw/main/models/"
@@ -333,6 +581,7 @@ class PreviewState:
         self.mcu_ser = None
         self._tlm_buf = bytearray()
         self._cmd_seq: int = 0
+        self._t0 = time.monotonic()
 
         self.pan_deg: float = 90.0
         self.tilt_deg: float = 90.0
@@ -342,9 +591,15 @@ class PreviewState:
         self.face_track: bool = False
         self.face_locked: bool = False
         self.use_kalman: bool = True
-        self.ctrl_mode: str = "pid"  # "pid" or "bangbang"
+        self.ctrl_mode: str = "pid"
         self.flip_pan: bool = False
         self.flip_tilt: bool = False
+
+        self.pid_kp: float = LIVE_PID_KP
+        self.pid_ki: float = LIVE_PID_KI
+        self.pid_kd: float = LIVE_PID_KD
+        self.kalman_q: float = LIVE_KALMAN_Q
+        self.kf_vx_deg_s: float = 0.0
 
         self.detector_name: str = "init..."
         self.ai_p50_ms: float = 0.0
@@ -358,8 +613,14 @@ class PreviewState:
 
         self.lidar_front_m: float | None = None
         self.target_depth_m: float | None = None
+        self.ransac_inliers: int = 0
+        self.ransac_total: int = 0
+        self.cone_deg: float = 0.0
         self.lidar_pts_s: int = 0
         self.lidar_samples: list[LidarSample] = []
+        self.radar_pts: list[tuple[float, float, int]] = []
+        # (t_rel_s, raw_pan_err_deg | None, kf_pan_err_deg | None, pan_deg)
+        self.trace: deque[tuple[float, float | None, float | None, float]] = deque(maxlen=140)
         self.stop_event = threading.Event()
 
     def connect_mcu(self, port: str, baudrate: int = 115200) -> None:
@@ -369,14 +630,14 @@ class PreviewState:
             ser = serial.Serial(port, baudrate=baudrate, timeout=0.05)
             time.sleep(0.3)
             ser.reset_input_buffer()
-            ser.write(f"GAINS,{LIVE_PID_KP:.1f},{LIVE_PID_KI:.1f},{LIVE_PID_KD:.1f}\n".encode("ascii"))
+            ser.write(f"GAINS,{self.pid_kp:.1f},{self.pid_ki:.1f},{self.pid_kd:.1f}\n".encode("ascii"))
             time.sleep(0.08)
             ser.reset_input_buffer()
             with self.mcu_lock:
                 self.mcu_ser = ser
             print(
                 f"[mcu] Connected to ESP32-S3 on {port} ({baudrate} baud, "
-                f"PID Kp={LIVE_PID_KP} Ki={LIVE_PID_KI} Kd={LIVE_PID_KD})"
+                f"PID Kp={self.pid_kp} Ki={self.pid_ki} Kd={self.pid_kd})"
             )
         except (ImportError, OSError, RuntimeError) as exc:
             print(f"[mcu] Disabled ({exc})", file=sys.stderr)
@@ -403,6 +664,22 @@ class PreviewState:
         with self.mcu_lock:
             with contextlib.suppress(OSError):
                 self._drain_telemetry_locked()
+
+    def update_live_gains(self, kp: float, ki: float, kd: float, q: float) -> tuple[float, float, float, float]:
+        kp = max(0.0, min(400.0, kp))
+        ki = max(0.0, min(80.0, ki))
+        kd = max(0.0, min(40.0, kd))
+        q = max(10.0, min(100000.0, q))
+        with self.lock:
+            self.pid_kp = kp
+            self.pid_ki = ki
+            self.pid_kd = kd
+            self.kalman_q = q
+        with self.mcu_lock:
+            if self.mcu_ser is not None:
+                with contextlib.suppress(OSError):
+                    self.mcu_ser.write(f"GAINS,{kp:.1f},{ki:.1f},{kd:.1f}\n".encode("ascii"))
+        return kp, ki, kd, q
 
     def send_closed_loop(self, pan_err_rad: float, tilt_err_rad: float, mode: int) -> bool:
         """Send an 18-byte Packed Binary CRC-8 command and read back live MCU telemetry."""
@@ -490,7 +767,6 @@ def build_face_detector(
     import cv2  # type: ignore[import-not-found]
     import numpy as np
 
-    # 1. ONNX Runtime INT8 (EXP-003 winner: 19.3 ms / 51.2 FPS on Pi 5 ARM64)
     try:
         import onnxruntime as ort  # type: ignore[import-not-found]
 
@@ -532,7 +808,6 @@ def build_face_detector(
     except (ImportError, RuntimeError, OSError) as exc:
         print(f"[face] ONNX Runtime INT8 unavailable ({exc}); falling back to OpenCV", file=sys.stderr)
 
-    # 2. Fallback: OpenCV YuNet FP32 (27 FPS on Pi 5)
     if hasattr(cv2, "FaceDetectorYN"):
         fp32_path = _ensure_model(
             model_dir / "face_detection_yunet_2023mar.onnx",
@@ -589,7 +864,7 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
         state.detector_name = det_name
 
     monitor = RuntimeMonitor(window_size=60, min_confidence_threshold=0.45)
-    kf = KalmanFilter2D(process_noise_q=4000.0, meas_noise_r=1.0)
+    kf = KalmanFilter2D(process_noise_q=LIVE_KALMAN_Q, meas_noise_r=1.0)
 
     frame_times: list[float] = []
     controls_reapplied = False
@@ -632,12 +907,17 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
                 cur_tilt = state.tilt_deg
                 wd_test_active = now < state.watchdog_test_until
                 lidar_samples = list(state.lidar_samples)
+                live_q = state.kalman_q
 
+            kf.set_process_noise(live_q)
             pan_sign = -DEFAULT_PAN_SIGN if flip_pan else DEFAULT_PAN_SIGN
             tilt_sign = -DEFAULT_TILT_SIGN if flip_tilt else DEFAULT_TILT_SIGN
             mcu_mode = MODE_PID if ctrl_mode_str == "pid" else MODE_BANG_BANG
 
-            # Watchdog test: drop outgoing packets so ESP32-S3 500 ms watchdog trips & homes
+            trace_raw_err: float | None = None
+            trace_kf_err: float | None = None
+            cone_deg = (90.0 - cur_pan) % 360.0
+
             if wd_test_active:
                 was_tracking = False
                 kf.reset()
@@ -673,12 +953,11 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
                     state.mean_conf = snap.mean_confidence
                     state.drift_alert = snap.drift_alert
 
-                # Predict Kalman state forward every frame
                 if kf.initialized:
                     kf.predict(dt)
 
                 age_s = now - last_face_seen
-                fresh_det = faces and last_bbox is not None
+                fresh_det = bool(faces and last_bbox is not None)
                 coasting = (not fresh_det) and (last_bbox is not None) and (age_s < 0.35) and kf.initialized
 
                 if fresh_det and last_bbox is not None:
@@ -689,24 +968,24 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
                     raw_pan_err_deg = math.degrees(raw_pan_err_rad)
                     raw_tilt_err_deg = math.degrees(raw_tilt_err_rad)
 
-                    # World-frame target servo angle (decouples turret rotation from target speed)
                     world_pan_meas = cur_pan + pan_sign * raw_pan_err_deg
                     world_tilt_meas = cur_tilt + tilt_sign * raw_tilt_err_deg
                     kf_pan_deg, kf_tilt_deg = kf.update(world_pan_meas, world_tilt_meas)
 
-                    if use_kalman:
-                        cmd_pan_err_deg = pan_sign * (kf_pan_deg - cur_pan)
-                        cmd_tilt_err_deg = tilt_sign * (kf_tilt_deg - cur_tilt)
-                    else:
-                        cmd_pan_err_deg = raw_pan_err_deg
-                        cmd_tilt_err_deg = raw_tilt_err_deg
+                    kf_pan_err_deg = pan_sign * (kf_pan_deg - cur_pan)
+                    kf_tilt_err_deg = tilt_sign * (kf_tilt_deg - cur_tilt)
+                    trace_raw_err = raw_pan_err_deg
+                    trace_kf_err = kf_pan_err_deg
 
-                    # Draw raw detection box (yellow)
+                    cmd_pan_err_deg = kf_pan_err_deg if use_kalman else raw_pan_err_deg
+                    cmd_tilt_err_deg = kf_tilt_err_deg if use_kalman else raw_tilt_err_deg
+
                     cv2.rectangle(overlay, (bx, by), (bx + bw, by + bh), (0, 220, 255), 2)
                 elif coasting:
                     kf_pan_deg, kf_tilt_deg = float(kf.x[0]), float(kf.x[1])
                     cmd_pan_err_deg = pan_sign * (kf_pan_deg - cur_pan)
                     cmd_tilt_err_deg = tilt_sign * (kf_tilt_deg - cur_tilt)
+                    trace_kf_err = cmd_pan_err_deg
                     conf = 0.0
                 else:
                     kf.reset()
@@ -719,13 +998,9 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
                     state.face_locked = locked
 
                 if locked:
-                    # 1D RANSAC LiDAR depth along the target's real-world bearing
-                    target_lidar_deg = (90.0 - cur_pan + cmd_pan_err_deg) % 360.0
-                    ransac = ransac_sector_depth_m(lidar_samples, center_deg=target_lidar_deg, half_width_deg=8.0)
-                    with state.lock:
-                        state.target_depth_m = ransac.depth_m if ransac is not None else None
+                    cone_deg = (90.0 - cur_pan + cmd_pan_err_deg) % 360.0
+                    ransac = ransac_sector_depth_m(lidar_samples, center_deg=cone_deg, half_width_deg=8.0)
 
-                    # Draw Kalman target ring & velocity vector (green)
                     u_kf, v_kf = cam.bearing_rad_to_pixel(
                         math.radians(cmd_pan_err_deg), math.radians(cmd_tilt_err_deg), w, h
                     )
@@ -735,7 +1010,6 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
 
                     vx_deg, vy_deg = kf.velocity_deg_s
                     if use_kalman and (abs(vx_deg) > 1.5 or abs(vy_deg) > 1.5):
-                        # Draw 0.25s predicted motion arrow
                         u_vel = pt_kf[0] + round(pan_sign * vx_deg * 1.4)
                         v_vel = pt_kf[1] + round(tilt_sign * vy_deg * 1.4)
                         cv2.arrowedLine(
@@ -747,7 +1021,6 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
                             tipLength=0.3,
                         )
 
-                    # Tag with confidence + RANSAC depth
                     tag = "COASTING (KF)" if coasting else f"FACE {conf:.2f}"
                     if ransac is not None:
                         tag += f" | Z={ransac.depth_m:.2f}m ({ransac.inliers}/{ransac.total})"
@@ -757,7 +1030,6 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
                         overlay, tag, (tag_x, tag_y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 230, 80), 2, cv2.LINE_AA
                     )
 
-                    # Apply small deadband (0.7 deg) so MG90S stays silent when dead-center
                     send_pan_rad = 0.0 if abs(cmd_pan_err_deg) < 0.7 else math.radians(cmd_pan_err_deg)
                     send_tilt_rad = 0.0 if abs(cmd_tilt_err_deg) < 0.7 else math.radians(cmd_tilt_err_deg)
                     if flip_pan:
@@ -766,9 +1038,6 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
                         send_tilt_rad = -send_tilt_rad
                     state.send_closed_loop(send_pan_rad, send_tilt_rad, mcu_mode)
                 else:
-                    with state.lock:
-                        state.target_depth_m = None
-                    # Keep heartbeat alive with zero error so turret holds steady while searching
                     state.send_closed_loop(0.0, 0.0, mcu_mode)
             else:
                 if was_tracking:
@@ -777,10 +1046,27 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
                     last_bbox = None
                     with state.lock:
                         state.face_locked = False
-                        state.target_depth_m = None
                     state.hold_manual_position()
 
-            # Center calibrated optical crosshair
+            # Always compute live RANSAC radar points along the active look-cone
+            ransac_live = ransac_sector_depth_m(lidar_samples, center_deg=cone_deg, half_width_deg=8.0)
+            radar_pts = classify_lidar_radar_points(
+                lidar_samples, center_deg=cone_deg, ransac=ransac_live, half_width_deg=8.0
+            )
+            vx_now, _ = kf.velocity_deg_s
+            with state.lock:
+                cur_pan_latest = state.pan_deg
+                cur_tilt_latest = state.tilt_deg
+                wd_flag = state.watchdog_tripped
+                p50_ms = state.ai_p50_ms
+                state.cone_deg = cone_deg
+                state.target_depth_m = ransac_live.depth_m if ransac_live is not None else None
+                state.ransac_inliers = ransac_live.inliers if ransac_live is not None else 0
+                state.ransac_total = ransac_live.total if ransac_live is not None else 0
+                state.radar_pts = radar_pts
+                state.kf_vx_deg_s = vx_now if kf.initialized else 0.0
+                state.trace.append((round(now - state._t0, 3), trace_raw_err, trace_kf_err, cur_pan_latest))
+
             cv2.drawMarker(
                 overlay,
                 (round(cx), round(cy)),
@@ -789,16 +1075,7 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
                 markerSize=22,
                 thickness=1,
             )
-            with state.lock:
-                front_m = state.lidar_front_m
-                tgt_m = state.target_depth_m
-                p_deg = state.pan_deg
-                t_deg = state.tilt_deg
-                wd_flag = state.watchdog_tripped
-                p50_ms = state.ai_p50_ms
-
-            z_val = tgt_m if tgt_m is not None else front_m
-            z_txt = f"{z_val:.2f}m" if z_val is not None else "n/a"
+            z_txt = f"{ransac_live.depth_m:.2f}m" if ransac_live is not None else "n/a"
             mode_txt = (
                 f"{ctrl_mode_str.upper()}+{'KF' if use_kalman else 'RAW'}"
                 if track_on
@@ -806,7 +1083,7 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
             )
             hud = (
                 f"{cur_fps:.0f}fps | {det_name} {p50_ms:.1f}ms | "
-                f"{mode_txt} | P{p_deg:.0f} T{t_deg:.0f} | Z={z_txt}"
+                f"{mode_txt} | P{cur_pan_latest:.0f} T{cur_tilt_latest:.0f} | Z={z_txt}"
             )
             cv2.putText(
                 overlay, hud, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 255, 0), 1, cv2.LINE_AA
@@ -851,7 +1128,7 @@ def lidar_worker(state: PreviewState, port: str) -> None:
                 continue
             pts += 1
             now = time.monotonic()
-            if now - window_start >= 0.25:
+            if now - window_start >= 0.2:
                 recent = reader.recent_samples()
                 front = sector_median_distance_m(recent, center_deg=0.0)
                 with state.lock:
@@ -911,6 +1188,21 @@ def make_handler(state: PreviewState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(payload)
                 return
 
+            if parsed.path == "/telemetry":
+                with state.lock:
+                    payload = {
+                        "cone_deg": state.cone_deg,
+                        "ransac_depth_m": state.target_depth_m,
+                        "ransac_inliers": state.ransac_inliers,
+                        "ransac_total": state.ransac_total,
+                        "radar": state.radar_pts,
+                        "trace": list(state.trace),
+                        "kf_vx_deg_s": state.kf_vx_deg_s,
+                        "pan_deg": state.pan_deg,
+                    }
+                self._send_json(payload)
+                return
+
             if parsed.path == "/stream.mjpg":
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
@@ -964,6 +1256,16 @@ def make_handler(state: PreviewState) -> type[BaseHTTPRequestHandler]:
                 self._send_json({"focus": val})
                 return
 
+            if parsed.path == "/gains":
+                qs = parse_qs(parsed.query)
+                kp = float(qs.get("kp", [str(state.pid_kp)])[0])
+                ki = float(qs.get("ki", [str(state.pid_ki)])[0])
+                kd = float(qs.get("kd", [str(state.pid_kd)])[0])
+                q = float(qs.get("q", [str(state.kalman_q)])[0])
+                kp, ki, kd, q = state.update_live_gains(kp, ki, kd, q)
+                self._send_json({"kp": kp, "ki": ki, "kd": kd, "q": q})
+                return
+
             if parsed.path == "/servo":
                 qs = parse_qs(parsed.query)
                 pan_req = float(qs.get("pan", [str(state.pan_deg)])[0])
@@ -1007,7 +1309,6 @@ def make_handler(state: PreviewState) -> type[BaseHTTPRequestHandler]:
                 return
 
             if parsed.path == "/watchdog_test":
-                # Ensure MCU is in closed-loop mode first, then pause packets for 2.5s
                 state.send_closed_loop(0.0, 0.0, MODE_PID)
                 with state.lock:
                     state.face_track = False
@@ -1022,7 +1323,7 @@ def make_handler(state: PreviewState) -> type[BaseHTTPRequestHandler]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Sentinel Turret Full-Stack Live HUD")
+    parser = argparse.ArgumentParser(description="Sentinel Turret Engineering Ground Station HUD")
     parser.add_argument(
         "--device",
         default="auto",
@@ -1071,7 +1372,7 @@ def main() -> None:
         lidar_t.start()
 
     server = ThreadingHTTPServer((args.host, args.port), make_handler(state))
-    print(f"Live full-stack HUD ready -> http://turret.local:{args.port}/  (Ctrl+C to stop)")
+    print(f"Live Engineering HUD ready -> http://192.168.1.138:{args.port}/  (Ctrl+C to stop)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

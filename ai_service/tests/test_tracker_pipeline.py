@@ -19,6 +19,7 @@ from sentinel_ai.tracker_pipeline import (
     TLM_PAYLOAD_LEN,
     CameraIntrinsics,
     KalmanFilter2D,
+    classify_lidar_radar_points,
     crc8,
     decode_tlm_stream,
     decode_yunet_ort,
@@ -76,6 +77,12 @@ def test_ransac_rejects_background_wall_outliers() -> None:
     assert res.total == 9
     assert res.inliers == 6
     assert abs(res.depth_m - 1.80) < 0.03
+
+    classified = classify_lidar_radar_points(samples, center_deg=0.0, ransac=res, half_width_deg=6.0)
+    inliers = [p for p in classified if p[2] == 1]
+    outliers = [p for p in classified if p[2] == 2]
+    assert len(inliers) == 6
+    assert len(outliers) == 3
 
 
 def test_binary_cmd_and_tlm_crc_roundtrip() -> None:

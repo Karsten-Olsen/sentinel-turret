@@ -182,6 +182,9 @@ class KalmanFilter2D:
         self.P = np.eye(4, dtype=np.float64) * 100.0
         self.initialized = False
 
+    def set_process_noise(self, process_noise_q: float) -> None:
+        self.q = max(1.0, min(200000.0, float(process_noise_q)))
+
     def init(self, pan_deg: float, tilt_deg: float) -> None:
         self.x = np.array([pan_deg, tilt_deg, 0.0, 0.0], dtype=np.float64)
         self.P = np.diag([4.0, 4.0, 400.0, 400.0])
@@ -239,6 +242,38 @@ class RansacDepthResult:
     depth_m: float
     inliers: int
     total: int
+
+
+def classify_lidar_radar_points(
+    samples: list[LidarSample],
+    center_deg: float,
+    ransac: RansacDepthResult | None,
+    half_width_deg: float = 8.0,
+    inlier_thresh_m: float = 0.12,
+    min_quality: int = 10,
+    min_range_m: float = 0.20,
+    max_range_m: float = 4.5,
+) -> list[tuple[float, float, int]]:
+    """Classify 360-deg LiDAR points for live radar visualization.
+
+    Returns [(angle_deg, distance_m, cls), ...] where:
+      cls = 0: ambient point outside the turret look-cone
+      cls = 1: RANSAC inlier (foreground target consensus)
+      cls = 2: RANSAC outlier inside look-cone (rejected background wall/clutter)
+    """
+    pts: list[tuple[float, float, int]] = []
+    for s in samples:
+        if s.quality < min_quality or not (min_range_m <= s.distance_m <= max_range_m):
+            continue
+        in_cone = angular_distance_deg(s.angle_deg, center_deg) <= half_width_deg
+        if not in_cone or ransac is None:
+            cls = 0
+        elif abs(s.distance_m - ransac.depth_m) <= inlier_thresh_m:
+            cls = 1
+        else:
+            cls = 2
+        pts.append((round(s.angle_deg, 1), round(s.distance_m, 3), cls))
+    return pts
 
 
 def ransac_sector_depth_m(
