@@ -24,7 +24,7 @@ Every performance claim in `README.md` MUST trace back to a logged entry below.
 1. **EXP-001 (Control — FYS4240 L12):** *(Logged below)* Bang-Bang with Hysteresis vs. Discrete PID + 500 ms serial-loss watchdog at 100 Hz.
 2. **EXP-002 (Estimation & Filtering — FYS4240 L7/L11):** *(Logged below)* Raw vs. Moving Average vs. Alpha vs. C++ Eigen Kalman Filter (Q/R ablation) vs. offline zero-phase `scipy.signal.filtfilt` under short occlusion.
 3. **EXP-003 (Edge AI — TEK5030 W05):** PyTorch FP32 vs. ONNX Runtime FP32 vs. ONNX INT8 on Raspberry Pi 5 — latency (p50/p95 ms), FPS, and detector confidence drift.
-4. **EXP-004 (3D Geometry & Fusion — TEK5030 W02/W06/W08/W09):** Uncalibrated pixel error vs. chessboard-calibrated camera (`K`, distortion) + $T_{CL} \in SE(3)$ RPLIDAR A1 projection (naive bbox mean depth vs. 1D RANSAC inlier depth) — metric distance error ($Z$ in meters) and outlier rejection rate.
+4. **EXP-004 (3D Geometry & Fusion — TEK5030 W02/W06/W08/W09):** *(Logged below)* Uncalibrated pixel error vs. chessboard-calibrated C922 (`0.1567 px` RMS) + $T_{CL}(\psi,\theta) \in SE(3)$ RPLIDAR A1 projection (naive bbox mean vs. 1D RANSAC inlier depth).
 5. **EXP-005 (Serial DAQ Framing — FYS4240 L3–L6):** *(Logged below)* ASCII CSV vs. Fixed-Size Packed Binary serial framing at `115200` baud with Producer–Consumer queue drop verification.
 
 ---
@@ -71,3 +71,17 @@ Every performance claim in `README.md` MUST trace back to a logged entry below.
   | **Eigen KF Physics-Tuned (`q=4000`)** | **`0.871°`** | **`0.644°`** | `2.892°` | **`0.0 ms`** | **`0.328°`** |
   | *Offline `scipy.signal.filtfilt` (non-causal ref)* | *`0.385°`* | *`0.286°`* | *`1.273°`* | *`0.0 ms`* | *`0.102°`* |
 - **Verdict & Failure Modes:** **Keep physics-tuned C++ Eigen `KalmanFilter2D`** — strictly beats every other causal estimator on Overall RMS (`0.871°`), Visible RMS (`0.644°`, `-43.6%` vs. Moving Avg, `-49.8%` vs. Alpha), eliminates the `33.3 ms` causal phase lag (`0.0 ms`), and cuts frame-to-frame jitter **3.4×** vs. raw detections. *Honest failure mode / Q-tuning trade-off:* Setting $q$ too small (`q=60`, underestimating human turn acceleration) causes `66.7 ms` turn lag, whereas a high-$q$ constant-velocity model can overshoot slightly along a tangent if the target curves sharply during a long blind occlusion (fixable in v2 via velocity damping or a Constant-Acceleration state).
+
+### EXP-004: Calibrated Camera Geometry & `SE(3)` + 1D RANSAC LiDAR Depth Fusion
+- **Date / Commit:** `2026-12-11` / `eaea720` *(C922 calibration on Pi 5 via `scripts/calibrate_camera.py`, fusion ablation via `scripts/run_exp004_fusion.py`, C++17 Eigen `LidarCameraFusion` verified via `ctest`)*
+- **Hardware:** `Logitech C922 (640×480, focus=0)` + `RPLIDAR A1` + `Raspberry Pi 5 (C++17 Eigen3)`
+- **Hypothesis:** Replacing an uncalibrated `60°` HFOV pinhole assumption with chessboard-calibrated C922 intrinsics (`K + Brown-Conrady`) will eliminate multi-degree bearing bias, and replacing naive bounding-box mean LiDAR depth with deterministic 1D RANSAC (`inlier_threshold_m = 0.15 m`) after $T_{CL}(\psi,\theta) \in SE(3)$ projection will cut metric distance MAE by >95% under ~37% wall/clutter outliers.
+- **Setup & Metrics:** (a) Real 49/49 chessboard calibration (`0.1567 px` RMS, `fx=702.58, fy=702.15, cx=310.65, cy=236.88`, `49.0° × 37.7°` FOV) evaluated over a 165-point image grid; (b) 40 trials × 3 distances (`1.0 m, 1.8 m, 2.8 m`) with 12 target returns (`1.5%` range noise) + 6 background wall returns (`4.5 m`) + 1 foreground clutter hit inside the target bbox (`assets/exp004_lidar_fusion.png`).
+- **Measured Result:**
+  | Test / Distance | Baseline Variant | Candidate Variant | Outlier Rejection / Gain |
+  | :--- | :---: | :---: | :---: |
+  | Bearing Error (`640×480` grid) | Uncalibrated `60°` guess: `3.351°` RMS (`5.97°` max) | Calibrated C922 (`K+D`): **`0.013°` calib RMS** (`<0.001°` inv) | **Eliminates `3.35°` RMS bias** |
+  | Metric Depth @ `1.0 m` | Naive Bbox Mean: `107.44 cm` MAE | **1D RANSAC:** **`0.30 cm` MAE** | `100.0%` outliers rejected |
+  | Metric Depth @ `1.8 m` | Naive Bbox Mean: `82.33 cm` MAE | **1D RANSAC:** **`0.64 cm` MAE** | `100.0%` outliers rejected |
+  | Metric Depth @ `2.8 m` | Naive Bbox Mean: `50.85 cm` MAE | **1D RANSAC:** **`0.91 cm` MAE** | `100.0%` outliers rejected |
+- **Verdict & Failure Modes:** **Keep calibrated `CameraModel` + `LidarCameraFusion` (`SE(3)` + 1D RANSAC).** Cuts depth MAE from `51–107 cm` down to `< 1 cm` under 37% outliers and eliminates `3.35°` uncalibrated bearing error. *Honest failure modes:* (1) If the target stands `< 0.15 m` from a flat background wall, target and wall merge into a single RANSAC cluster; (2) A single 2D horizontal LiDAR plane only intersects targets within the laser elevation slice, so rigid base mounting + accurate vertical offset measurement (`ΔZ`) are required when panning/tilting far off horizontal.

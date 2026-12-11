@@ -12,6 +12,7 @@ find_package(Eigen3 3.3 REQUIRED NO_MODULE)
 add_library(sentinel_core
   src/camera_model.cpp
   src/kalman_filter.cpp
+  src/lidar_fusion.cpp
 )
 target_include_directories(sentinel_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -29,6 +30,10 @@ if(SENTINEL_BUILD_TESTS)
   add_executable(test_camera_model tests/test_camera_model.cpp)
   target_link_libraries(test_camera_model PRIVATE sentinel_core)
   add_test(NAME test_camera_model COMMAND test_camera_model)
+
+  add_executable(test_lidar_fusion tests/test_lidar_fusion.cpp)
+  target_link_libraries(test_lidar_fusion PRIVATE sentinel_core)
+  add_test(NAME test_lidar_fusion COMMAND test_lidar_fusion)
 
   add_executable(test_protocol tests/test_protocol.cpp)
   target_link_libraries(test_protocol PRIVATE sentinel_core)

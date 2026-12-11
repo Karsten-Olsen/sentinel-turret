@@ -55,7 +55,6 @@ class LidarCameraFusion {
   [[nodiscard]] const PoseSE3& extrinsic_cam_lidar() const { return t_cam_lidar_; }
   [[nodiscard]] const RansacDepthConfig& config() const { return cfg_; }
 
-  // TODO (Human Core - TEK5030 W06/W08): Project scan points and run 1D RANSAC depth estimation.
   [[nodiscard]] DepthEstimate estimate_target_depth(
       const std::vector<LidarScanPoint>& scan, const BoundingBox2D& target_bbox) const;
 
@@ -64,5 +63,15 @@ class LidarCameraFusion {
   PoseSE3 t_cam_lidar_;
   RansacDepthConfig cfg_;
 };
+
+// Default rigid transform from RPLIDAR A1 frame (+X fwd, +Y left, +Z up) to
+// optical base frame (+X right, +Y down, +Z fwd) when camera sits height_m above LiDAR.
+[[nodiscard]] PoseSE3 make_default_base_from_lidar(double cam_height_above_lidar_m = 0.12,
+                                                   double cam_forward_offset_m = 0.0);
+
+// SE(3) frame chaining (TEK5030 W08): compose T_cam_lidar(pan, tilt) = T_cam_base(pan, tilt) * T_base_lidar.
+// Positive pan_rad turns camera right; positive tilt_rad pitches camera down.
+[[nodiscard]] PoseSE3 compose_turret_extrinsic(const PoseSE3& t_base_lidar, double pan_rad,
+                                               double tilt_rad, Vec3 t_cam_pivot = {});
 
 }  // namespace sentinel
