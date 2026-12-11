@@ -23,7 +23,7 @@ Every performance claim in `README.md` MUST trace back to a logged entry below.
 ## Planned December Ablations *(Aligned with [ADR 002](adr/002-course-aligned-vision-daq.md) & [Course Map](course-mapping.md))*
 1. **EXP-001 (Control — FYS4240 L12):** *(Logged below)* Bang-Bang with Hysteresis vs. Discrete PID + 500 ms serial-loss watchdog at 100 Hz.
 2. **EXP-002 (Estimation & Filtering — FYS4240 L7/L11):** *(Logged below)* Raw vs. Moving Average vs. Alpha vs. C++ Eigen Kalman Filter (Q/R ablation) vs. offline zero-phase `scipy.signal.filtfilt` under short occlusion.
-3. **EXP-003 (Edge AI — TEK5030 W05):** PyTorch FP32 vs. ONNX Runtime FP32 vs. ONNX INT8 on Raspberry Pi 5 — latency (p50/p95 ms), FPS, and detector confidence drift.
+3. **EXP-003 (Edge AI — TEK5030 W05):** *(Logged below)* OpenCV DNN vs. ONNX Runtime FP32 vs. INT8 on Raspberry Pi 5 ARM64 CPU — p50/p95 latency, FPS, model size, and confidence drift.
 4. **EXP-004 (3D Geometry & Fusion — TEK5030 W02/W06/W08/W09):** *(Logged below)* Uncalibrated pixel error vs. chessboard-calibrated C922 (`0.1567 px` RMS) + $T_{CL}(\psi,\theta) \in SE(3)$ RPLIDAR A1 projection (naive bbox mean vs. 1D RANSAC inlier depth).
 5. **EXP-005 (Serial DAQ Framing — FYS4240 L3–L6):** *(Logged below)* ASCII CSV vs. Fixed-Size Packed Binary serial framing at `115200` baud with Producer–Consumer queue drop verification.
 
@@ -85,3 +85,18 @@ Every performance claim in `README.md` MUST trace back to a logged entry below.
   | Metric Depth @ `1.8 m` | Naive Bbox Mean: `82.33 cm` MAE | **1D RANSAC:** **`0.64 cm` MAE** | `100.0%` outliers rejected |
   | Metric Depth @ `2.8 m` | Naive Bbox Mean: `50.85 cm` MAE | **1D RANSAC:** **`0.91 cm` MAE** | `100.0%` outliers rejected |
 - **Verdict & Failure Modes:** **Keep calibrated `CameraModel` + `LidarCameraFusion` (`SE(3)` + 1D RANSAC).** Cuts depth MAE from `51–107 cm` down to `< 1 cm` under 37% outliers and eliminates `3.35°` uncalibrated bearing error. *Honest failure modes:* (1) If the target stands `< 0.15 m` from a flat background wall, target and wall merge into a single RANSAC cluster; (2) A single 2D horizontal LiDAR plane only intersects targets within the laser elevation slice, so rigid base mounting + accurate vertical offset measurement (`ΔZ`) are required when panning/tilting far off horizontal.
+
+### EXP-003: Edge AI Inference — OpenCV DNN vs. ONNX Runtime FP32 & INT8 + Confidence Drift on Raspberry Pi 5
+- **Date / Commit:** `2026-12-11` / `f1a7e16` *(run live on Raspberry Pi 5 `aarch64` via `scripts/run_exp003_onnx_bench.py`)*
+- **Hardware:** `Raspberry Pi 5 (4 GB, ARM Cortex-A76 aarch64, Debian Trixie, Python 3.13, OpenCV 5.1.0, ONNX Runtime 1.32.0)`
+- **Hypothesis:** Quantizing the production YuNet face detector (`227.1 KB` FP32 $\to$ `98.1 KB` INT8, `-56.8%` size) and executing with ONNX Runtime's ARM64 INT8 kernels will bring `640×640` inference well under the `33.3 ms` (`30 FPS`) real-time budget with minimal confidence drop (`|Δ| < 0.05`), while `RuntimeMonitor` catches severe optical degradation (`drift_alert=True`).
+- **Setup & Metrics:** 100 timed inferences (`20` identical `640×640` C922 frames × `5` repeats after 10 warmup passes) per runtime variant, logged through `sentinel_ai.monitor.RuntimeMonitor(min_confidence_threshold=0.45)`, plus a dim+blur stress pass (`assets/exp003_onnx_benchmark.png`).
+- **Measured Result:**
+  | Variant | Model Size | Latency (p50 / p95) | Throughput | Mean Confidence | Drift Alert |
+  | :--- | :---: | :---: | :---: | :---: | :---: |
+  | OpenCV DNN FP32 | `227.1 KB` | `36.37 / 36.61 ms` | `27.4 FPS` | `0.9184` | `False` |
+  | OpenCV DNN INT8 *(regression!)* | `98.1 KB` | `115.22 / 115.41 ms` | `8.7 FPS` (`3.17× slower`) | `0.8923` | `False` |
+  | ONNX Runtime FP32 | `227.1 KB` | `36.87 / 37.14 ms` | `27.0 FPS` | `0.9184` | `False` |
+  | **ONNX Runtime INT8** | **`98.1 KB` (`-56.8%`)** | **`19.29 / 19.55 ms` (`1.91× faster`)** | **`51.2 FPS`** | **`0.8923` (`Δ = -0.0261`)** | `False` |
+  | Drift Stress (`Dim + Blur` FP32) | `227.1 KB` | `37.08 / 37.37 ms` | `26.9 FPS` | `0.0000` | **`True` ✓** |
+- **Verdict & Failure Modes:** **Adopt ONNX Runtime INT8 for edge deployment** — cuts p50 latency by **47.7%** (`36.87 → 19.29 ms`, **`1.91×` speedup**), lifts `640×640` throughput above the `30 FPS` camera budget (**`51.2 FPS`**), shrinks weights **56.8%**, and incurs only **`-0.0261`** (`-2.8%`) confidence delta (with bit-for-bit confidence agreement between OpenCV and ORT). *Critical runtime discovery:* Running the exact same INT8 `.onnx` file through OpenCV 5.1's DNN backend was **`5.97×` slower (`115.22 ms`, `8.7 FPS`)** than ONNX Runtime (`19.29 ms`) because OpenCV's new graph engine falls back to unoptimized ARM64 QDQ execution — proving you must benchmark the **runtime + quantization pair together**, never assume INT8 is automatically faster!

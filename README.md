@@ -19,22 +19,24 @@ flowchart LR
 ```
 
 ## Hardware Bill of Materials
-- **Edge Compute:** Raspberry Pi 5 (4 GB, Active Cooler)
-- **Real-Time Controller:** Arduino Uno *(default)* or ESP32-S3 N16R8 *(dual PlatformIO config)*
-- **Sensors:** USB Webcam + RPLIDAR A1 360° 2D Laser Scanner
-- **Actuators & Display:** 2× MG90S Metal-Gear Micro Servos + 0.91" OLED
-- **Power Isolation:** 2× independent 5V/5A UBEC regulators (Pi 5 rail vs. Servo rail + 1000µF cap, common GND)
+- **Edge Compute:** Raspberry Pi 5 (4 GB, Active Cooler, 64-bit Debian Trixie)
+- **Real-Time Controller:** ESP32-S3 N16R8 *(active, 14-bit LEDC hardware PWM)* or Arduino Uno *(dual PlatformIO config)*
+- **Sensors:** Logitech C922 Pro Stream Webcam *(calibrated `0.1567 px` RMS)* + RPLIDAR A1 360° 2D Laser Scanner
+- **Actuators & CAD:** 2× MG90S Metal-Gear Micro Servos + custom 3D-printed 3-point thrust-ring pan-tilt turret (`hardware/cad/`)
+- **Power Isolation:** Independent USB-C rail for Pi 5 + isolated `19V → 5V/5A UBEC` + `1000µF` cap for MG90S servo rail (common GND)
 
-## Benchmark Results *(Populated via `docs/experiments.md`)*
+## Benchmark Results *(All claims verified in [docs/experiments.md](docs/experiments.md))*
 
-| Stage / Variant | Hardware | Latency (p50 / p95) | Throughput | Tracking / Control Metric |
+| Experiment / Subsystem | Hardware | Latency / Timing | Throughput / Storage | Key Verified Engineering Gain |
 | :--- | :--- | :---: | :---: | :--- |
-| Baseline Detector (PyTorch FP32) | Pi 5 CPU | *TBD* | *TBD* | *Baseline mAP / confidence* |
-| Optimized Detector (ONNX INT8) | Pi 5 CPU | *TBD* | *TBD* | *Speedup + drift delta* |
-| Closed-Loop PID (Raw vs. Kalman) | Uno + Pi 5 | *TBD* | 100 Hz MCU | *Overshoot % & settling time* |
+| **EXP-001:** Control (`Bang-Bang` vs. `DiscretePid`) | ESP32-S3 + Pi 5 | `10.000 ms` loop (`499.9 ms` watchdog) | `100.0 Hz` MCU | **`-23.4%`** steady RMS (`0.700° → 0.536°`), verified auto-home |
+| **EXP-002:** Filtering (`Raw/MA/Alpha` vs. `Eigen KF`) | Pi 5 C++17 Eigen3 | **`0.0 ms` phase lag** (vs. `33.3 ms`) | `30 Hz` vision | **`-43.6%`** RMS vs. MA, **`-49.8%`** vs. Alpha, **`3.4×`** less jitter |
+| **EXP-003:** Edge AI (`ONNX FP32` vs. `ONNX INT8`) | Pi 5 ARM64 CPU | **`19.29 / 19.55 ms`** (`p50/p95`) | **`51.2 FPS`** (`98.1 KB`) | **`1.91×` speedup**, `-56.8%` size, `Δconf = -0.026` *(vs. OpenCV INT8 `115.2 ms`)* |
+| **EXP-004:** Calibration + `SE(3)` & 1D RANSAC Fusion | C922 + RPLIDAR A1 | `0.1567 px` calib RMS (`49/49`) | `100%` outlier rejection | Bearing `3.35° → 0.013°`; Depth MAE `51–107 cm → 0.3–0.9 cm` |
+| **EXP-005:** Serial DAQ (`ASCII CSV` vs. `Binary CRC-8`) | ESP32-S3 ↔ Pi 5 | `10.000 / 10.004 ms` MCU Δt | **`29.0 B/sample`** (`0` drops) | **`-53.4%`** DAQ disk size (`2.14×`), `100.0 Hz`, CRC-8 verified |
 
 ## Engineering Decisions & Trade-offs
-See [docs/adr/001-system-architecture.md](docs/adr/001-system-architecture.md) and [docs/experiments.md](docs/experiments.md) for documented hypotheses, ablations, and failure modes.
+See [docs/adr/001-system-architecture.md](docs/adr/001-system-architecture.md), [docs/adr/002-course-aligned-vision-daq.md](docs/adr/002-course-aligned-vision-daq.md), [docs/course-mapping.md](docs/course-mapping.md), and [docs/experiments.md](docs/experiments.md) for documented hypotheses, ablations, plots (`assets/exp00*.png`), and honest failure modes.
 
 ## Quickstart (Hardware-Free CI / Dev Mode)
 
