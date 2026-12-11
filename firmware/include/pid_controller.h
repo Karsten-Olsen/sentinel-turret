@@ -20,6 +20,13 @@ class DiscretePid {
     has_prev_ = false;
   }
 
+  void set_gains(float kp, float ki, float kd) {
+    cfg_.kp = kp;
+    cfg_.ki = ki;
+    cfg_.kd = kd;
+    reset();
+  }
+
   float step(float error, float dt_sec) {
     if (dt_sec <= 0.0f) return 0.0f;
     const float p = cfg_.kp * error;

@@ -24,4 +24,8 @@ if(SENTINEL_BUILD_TESTS)
   target_link_libraries(test_protocol PRIVATE sentinel_core)
   target_include_directories(test_protocol PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../firmware/include)
   add_test(NAME test_protocol COMMAND test_protocol)
+
+  add_executable(test_controllers tests/test_controllers.cpp)
+  target_include_directories(test_controllers PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../firmware/include)
+  add_test(NAME test_controllers COMMAND test_controllers)
 endif()
