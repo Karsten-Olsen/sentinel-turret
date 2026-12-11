@@ -128,7 +128,7 @@ class DaqLogger:
                 dropped=self._dropped,
             )
 
-    def __enter__(self) -> DaqLogger:
+    def __enter__(self) -> DaqLogger:  # noqa: PYI034
         self.start()
         return self
 

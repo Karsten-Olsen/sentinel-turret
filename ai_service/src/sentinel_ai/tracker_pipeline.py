@@ -79,14 +79,14 @@ def decode_tlm_stream(buf: bytearray) -> list[TelemetryFrame]:
             and buf[idx + 1] == SYNC_1
             and buf[idx + 2] == MSG_TLM
             and buf[idx + 3] == TLM_PAYLOAD_LEN
+            and buf[idx + 25] == crc8(bytes(buf[idx + 2 : idx + 25]))
         ):
-            if buf[idx + 25] == crc8(bytes(buf[idx + 2 : idx + 25])):
-                ts_us, pan_d, tilt_d, pan_e, tilt_e, flags = struct.unpack(
-                    "<IffffB", buf[idx + 4 : idx + 25]
-                )
-                frames.append(TelemetryFrame(ts_us, pan_d, tilt_d, pan_e, tilt_e, flags))
-                idx += TLM_FRAME_LEN
-                continue
+            ts_us, pan_d, tilt_d, pan_e, tilt_e, flags = struct.unpack(
+                "<IffffB", buf[idx + 4 : idx + 25]
+            )
+            frames.append(TelemetryFrame(ts_us, pan_d, tilt_d, pan_e, tilt_e, flags))
+            idx += TLM_FRAME_LEN
+            continue
         idx += 1
     del buf[:idx]
     return frames

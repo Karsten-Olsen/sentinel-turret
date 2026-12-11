@@ -293,6 +293,22 @@ def apply_v4l2_controls(device: str, focus_absolute: int) -> None:
             print(f"[v4l2] {ctrl} -> {res.stderr.strip()}", file=sys.stderr)
 
 
+def resolve_camera_device(requested: str) -> str:
+    """Auto-detect USB webcam capture node even if /dev/video0 re-enumerates to /dev/video1."""
+    if requested != "auto":
+        return requested
+    by_id = Path("/dev/v4l/by-id")
+    if by_id.exists():
+        for pattern in ("*C922*video-index0*", "*Logitech*video-index0*", "*video-index0*"):
+            matches = sorted(by_id.glob(pattern))
+            if matches:
+                return str(matches[0].resolve())
+    for dev in ("/dev/video0", "/dev/video1", "/dev/video2"):
+        if Path(dev).exists():
+            return dev
+    return "/dev/video0"
+
+
 def resolve_mcu_port(requested: str) -> str | None:
     """Auto-detect ESP32-S3 / Arduino serial device across ttyACM0/ttyACM1 re-enumerations."""
     if requested != "auto":
@@ -1007,7 +1023,11 @@ def make_handler(state: PreviewState) -> type[BaseHTTPRequestHandler]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Sentinel Turret Full-Stack Live HUD")
-    parser.add_argument("--device", default="/dev/video0", help="V4L2 camera device")
+    parser.add_argument(
+        "--device",
+        default="auto",
+        help="V4L2 camera device ('auto' checks /dev/v4l/by-id and /dev/video0..2)",
+    )
     parser.add_argument("--width", type=int, default=640)
     parser.add_argument("--height", type=int, default=480)
     parser.add_argument("--fps", type=int, default=30)
@@ -1030,7 +1050,9 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    state = PreviewState(device=args.device, focus=args.focus, save_dir=args.save_dir)
+    cam_dev = resolve_camera_device(args.device)
+    print(f"[cam] Using V4L2 camera device: {cam_dev}")
+    state = PreviewState(device=cam_dev, focus=args.focus, save_dir=args.save_dir)
     if not args.no_mcu:
         mcu_port = resolve_mcu_port(args.mcu_port)
         if mcu_port is not None:
