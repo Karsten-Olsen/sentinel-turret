@@ -54,12 +54,15 @@ def capture_eval_frames(
     import cv2  # type: ignore[import-not-found]
 
     frames: list[np.ndarray] = []
-    cap = cv2.VideoCapture(device, cv2.CAP_V4L2)
+    # OpenCV 5 V4L2 prefers integer index (e.g. 0) over device path string ("/dev/video0").
+    cam_src: int | str = int(device.replace("/dev/video", "")) if device.startswith("/dev/video") else device
+    cap = cv2.VideoCapture(cam_src, cv2.CAP_V4L2)
+    if not cap.isOpened():
+        cap = cv2.VideoCapture(device)
     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
     if cap.isOpened():
-        # Warm up auto-exposure/buffer
         for _ in range(10):
             cap.read()
         for _ in range(count):
@@ -174,8 +177,8 @@ def main() -> None:
     parser.add_argument("--device", default="/dev/video0")
     parser.add_argument("--frames", type=int, default=20, help="Unique frames to capture")
     parser.add_argument("--repeats", type=int, default=5, help="Passes per variant (frames*repeats)")
-    parser.add_argument("--width", type=int, default=320)
-    parser.add_argument("--height", type=int, default=240)
+    parser.add_argument("--width", type=int, default=640)
+    parser.add_argument("--height", type=int, default=640)
     args = parser.parse_args()
 
     model_dir = REPO_ROOT / "data" / "raw" / "models"
