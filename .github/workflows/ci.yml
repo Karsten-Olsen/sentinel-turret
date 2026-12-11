@@ -10,6 +10,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install Eigen3
+        run: sudo apt-get update && sudo apt-get install -y libeigen3-dev
       - name: Configure & Build C++ Core
         run: |
           cmake -S vision_cpp -B vision_cpp/build

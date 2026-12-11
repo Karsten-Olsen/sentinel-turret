@@ -1,11 +1,11 @@
 #pragma once
 
-#include <array>
+#include <Eigen/Dense>
 
 namespace sentinel {
 
 // Constant-velocity 2D target state: [x, y, vx, vy]
-// Human-owned core algorithm (co-authored in Phase 2, Dec 8-9).
+// Human-owned core algorithm (FYS4240 L11, EXP-002).
 struct State2D {
   double x = 0.0;
   double y = 0.0;
@@ -15,18 +15,20 @@ struct State2D {
 
 class KalmanFilter2D {
  public:
-  explicit KalmanFilter2D(double process_noise = 1e-2, double measurement_noise = 1.0);
+  explicit KalmanFilter2D(double process_noise = 10.0, double measurement_noise = 0.05);
 
   void reset(double x, double y);
   void predict(double dt_sec);
   void update(double meas_x, double meas_y);
 
-  [[nodiscard]] State2D state() const { return state_; }
+  [[nodiscard]] State2D state() const;
+  [[nodiscard]] double position_variance() const { return P_(0, 0) + P_(1, 1); }
 
  private:
-  State2D state_{};
-  double q_;
-  double r_;
+  Eigen::Vector4d x_ = Eigen::Vector4d::Zero();
+  Eigen::Matrix4d P_ = Eigen::Matrix4d::Identity();
+  double q_;  // white-noise acceleration variance
+  double r_;  // 2D measurement noise variance
   bool initialized_ = false;
 };
 

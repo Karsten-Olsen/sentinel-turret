@@ -7,11 +7,17 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(SENTINEL_BUILD_TESTS "Build C++ unit tests" ON)
 
+find_package(Eigen3 3.3 REQUIRED NO_MODULE)
+
 add_library(sentinel_core
+  src/camera_model.cpp
   src/kalman_filter.cpp
 )
 target_include_directories(sentinel_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(sentinel_core PUBLIC
+  Eigen3::Eigen
 )
 
 if(SENTINEL_BUILD_TESTS)
@@ -19,6 +25,10 @@ if(SENTINEL_BUILD_TESTS)
   add_executable(test_kalman tests/test_kalman.cpp)
   target_link_libraries(test_kalman PRIVATE sentinel_core)
   add_test(NAME test_kalman COMMAND test_kalman)
+
+  add_executable(test_camera_model tests/test_camera_model.cpp)
+  target_link_libraries(test_camera_model PRIVATE sentinel_core)
+  add_test(NAME test_camera_model COMMAND test_camera_model)
 
   add_executable(test_protocol tests/test_protocol.cpp)
   target_link_libraries(test_protocol PRIVATE sentinel_core)
