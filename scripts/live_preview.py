@@ -797,7 +797,8 @@ def build_face_detector(
         )
         if int8_path is not None:
             opts = ort.SessionOptions()
-            opts.intra_op_num_threads = 4
+            opts.intra_op_num_threads = 2
+            opts.inter_op_num_threads = 1
             opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             sess = ort.InferenceSession(
                 str(int8_path), sess_options=opts, providers=["CPUExecutionProvider"]
@@ -892,6 +893,12 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
     last_face_seen = 0.0
     last_bbox: tuple[int, int, int, int, float] | None = None
     was_tracking = False
+    frame_idx = 0
+    det_stride = 2  # 15 Hz AI + 30 Hz Kalman prediction + 100 Hz ESP32-S3 PID
+    last_temp_check = 0.0
+    last_radar_update = 0.0
+    ransac_live = None
+    radar_pts: list[tuple[float, float, int]] = []
 
     try:
         while not state.stop_event.is_set():
@@ -908,6 +915,17 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
             now = time.monotonic()
             dt = max(1e-3, min(0.15, now - last_ts))
             last_ts = now
+            frame_idx += 1
+
+            # Closed-loop thermal load governor (protects PLA enclosure & avoids 85C throttle)
+            if now - last_temp_check >= 1.5:
+                last_temp_check = now
+                t_c = read_cpu_temp_c()
+                if t_c is not None:
+                    if t_c >= 72.0:
+                        det_stride = 3  # 10 Hz AI + 30 Hz Kalman + 100 Hz PID
+                    elif t_c <= 65.0:
+                        det_stride = 2  # 15 Hz AI + 30 Hz Kalman + 100 Hz PID
 
             frame_times.append(now)
             frame_times = [t for t in frame_times if now - t <= 1.0]
@@ -955,30 +973,33 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
                 )
             elif track_on and detect_faces is not None:
                 was_tracking = True
-                t_det0 = time.perf_counter()
-                faces = detect_faces(frame)
-                det_ms = (time.perf_counter() - t_det0) * 1000.0
+                run_det = (frame_idx % det_stride == 0) or (not kf.initialized)
+                faces: list[tuple[int, int, int, int, float]] = []
+                if run_det:
+                    t_det0 = time.perf_counter()
+                    faces = detect_faces(frame)
+                    det_ms = (time.perf_counter() - t_det0) * 1000.0
+                    if faces:
+                        best = max(faces, key=lambda r: r[2] * r[3])
+                        last_bbox = best
+                        last_face_seen = now
+                        monitor.record(det_ms, best[4])
+                    else:
+                        monitor.record(det_ms, 0.0)
 
-                if faces:
-                    best = max(faces, key=lambda r: r[2] * r[3])
-                    last_bbox = best
-                    last_face_seen = now
-                    monitor.record(det_ms, best[4])
-                else:
-                    monitor.record(det_ms, 0.0)
-
-                snap = monitor.snapshot()
-                with state.lock:
-                    state.ai_p50_ms = snap.p50_ms
-                    state.mean_conf = snap.mean_confidence
-                    state.drift_alert = snap.drift_alert
+                    snap = monitor.snapshot()
+                    with state.lock:
+                        state.ai_p50_ms = snap.p50_ms
+                        state.mean_conf = snap.mean_confidence
+                        state.drift_alert = snap.drift_alert
 
                 if kf.initialized:
                     kf.predict(dt)
 
                 age_s = now - last_face_seen
-                fresh_det = bool(faces and last_bbox is not None)
-                coasting = (not fresh_det) and (last_bbox is not None) and (age_s < 0.35) and kf.initialized
+                fresh_det = bool(run_det and faces and last_bbox is not None)
+                bridged = (not run_det) and (last_bbox is not None) and (age_s < 0.20) and kf.initialized
+                coasting = (not fresh_det) and (not bridged) and (last_bbox is not None) and (age_s < 0.40) and kf.initialized
 
                 if fresh_det and last_bbox is not None:
                     bx, by, bw, bh, conf = last_bbox
@@ -1001,26 +1022,27 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
                     cmd_tilt_err_deg = kf_tilt_err_deg if use_kalman else raw_tilt_err_deg
 
                     cv2.rectangle(overlay, (bx, by), (bx + bw, by + bh), (0, 220, 255), 2)
-                elif coasting:
+                elif bridged or coasting:
                     kf_pan_deg, kf_tilt_deg = float(kf.x[0]), float(kf.x[1])
                     cmd_pan_err_deg = pan_sign * (kf_pan_deg - cur_pan)
                     cmd_tilt_err_deg = tilt_sign * (kf_tilt_deg - cur_tilt)
                     trace_kf_err = cmd_pan_err_deg
-                    conf = 0.0
+                    conf = last_bbox[4] if (bridged and last_bbox is not None) else 0.0
+                    if bridged and last_bbox is not None:
+                        bx, by, bw, bh, _ = last_bbox
+                        cv2.rectangle(overlay, (bx, by), (bx + bw, by + bh), (0, 220, 255), 2)
                 else:
                     kf.reset()
                     cmd_pan_err_deg = 0.0
                     cmd_tilt_err_deg = 0.0
                     conf = 0.0
 
-                locked = bool(fresh_det or coasting)
+                locked = bool(fresh_det or bridged or coasting)
                 with state.lock:
                     state.face_locked = locked
 
                 if locked:
                     cone_deg = (90.0 - cur_pan + cmd_pan_err_deg) % 360.0
-                    ransac = ransac_sector_depth_m(lidar_samples, center_deg=cone_deg, half_width_deg=8.0)
-
                     u_kf, v_kf = cam.bearing_rad_to_pixel(
                         math.radians(cmd_pan_err_deg), math.radians(cmd_tilt_err_deg), w, h
                     )
@@ -1042,8 +1064,8 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
                         )
 
                     tag = "COASTING (KF)" if coasting else f"FACE {conf:.2f}"
-                    if ransac is not None:
-                        tag += f" | Z={ransac.depth_m:.2f}m ({ransac.inliers}/{ransac.total})"
+                    if ransac_live is not None:
+                        tag += f" | Z={ransac_live.depth_m:.2f}m ({ransac_live.inliers}/{ransac_live.total})"
                     tag_x = max(6, min(w - 220, pt_kf[0] - 50))
                     tag_y = max(44, pt_kf[1] - 16)
                     cv2.putText(
@@ -1068,11 +1090,13 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
                         state.face_locked = False
                     state.hold_manual_position()
 
-            # Always compute live RANSAC radar points along the active look-cone
-            ransac_live = ransac_sector_depth_m(lidar_samples, center_deg=cone_deg, half_width_deg=8.0)
-            radar_pts = classify_lidar_radar_points(
-                lidar_samples, center_deg=cone_deg, ransac=ransac_live, half_width_deg=8.0
-            )
+            # Update RANSAC + 2D radar at 10 Hz (matches RPLIDAR scan rate & browser poll)
+            if now - last_radar_update >= 0.10:
+                last_radar_update = now
+                ransac_live = ransac_sector_depth_m(lidar_samples, center_deg=cone_deg, half_width_deg=8.0)
+                radar_pts = classify_lidar_radar_points(
+                    lidar_samples, center_deg=cone_deg, ransac=ransac_live, half_width_deg=8.0
+                )
             vx_now, _ = kf.velocity_deg_s
             with state.lock:
                 cur_pan_latest = state.pan_deg
@@ -1087,44 +1111,50 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
                 state.kf_vx_deg_s = vx_now if kf.initialized else 0.0
                 state.trace.append((round(now - state._t0, 3), trace_raw_err, trace_kf_err, cur_pan_latest))
 
-            cv2.drawMarker(
-                overlay,
-                (round(cx), round(cy)),
-                (0, 255, 0),
-                markerType=cv2.MARKER_CROSS,
-                markerSize=22,
-                thickness=1,
-            )
-            z_txt = f"{ransac_live.depth_m:.2f}m" if ransac_live is not None else "n/a"
-            mode_txt = (
-                f"{ctrl_mode_str.upper()}+{'KF' if use_kalman else 'RAW'}"
-                if track_on
-                else "MANUAL"
-            )
-            hud = (
-                f"{cur_fps:.0f}fps | {det_name} {p50_ms:.1f}ms | "
-                f"{mode_txt} | P{cur_pan_latest:.0f} T{cur_tilt_latest:.0f} | Z={z_txt}"
-            )
-            cv2.putText(
-                overlay, hud, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 255, 0), 1, cv2.LINE_AA
-            )
-            if wd_flag:
-                cv2.putText(
+            # Encode browser MJPEG at 15 FPS (every 2nd frame) while tracking runs full 30 Hz
+            if frame_idx % 2 == 0:
+                cv2.drawMarker(
                     overlay,
-                    "WATCHDOG TRIPPED - SAFE HOMING",
-                    (10, 48),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.58,
-                    (0, 80, 255),
-                    2,
-                    cv2.LINE_AA,
+                    (round(cx), round(cy)),
+                    (0, 255, 0),
+                    markerType=cv2.MARKER_CROSS,
+                    markerSize=22,
+                    thickness=1,
                 )
+                z_txt = f"{ransac_live.depth_m:.2f}m" if ransac_live is not None else "n/a"
+                mode_txt = (
+                    f"{ctrl_mode_str.upper()}+{'KF' if use_kalman else 'RAW'}"
+                    if track_on
+                    else "MANUAL"
+                )
+                ai_hz = round(30 / det_stride)
+                hud = (
+                    f"{cur_fps:.0f}fps | {det_name}@{ai_hz}Hz {p50_ms:.1f}ms | "
+                    f"{mode_txt} | P{cur_pan_latest:.0f} T{cur_tilt_latest:.0f} | Z={z_txt}"
+                )
+                cv2.putText(
+                    overlay, hud, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 255, 0), 1, cv2.LINE_AA
+                )
+                if wd_flag:
+                    cv2.putText(
+                        overlay,
+                        "WATCHDOG TRIPPED - SAFE HOMING",
+                        (10, 48),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.58,
+                        (0, 80, 255),
+                        2,
+                        cv2.LINE_AA,
+                    )
 
-            encoded_ok, buf = cv2.imencode(".jpg", overlay, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-            if encoded_ok:
+                encoded_ok, buf = cv2.imencode(".jpg", overlay, [int(cv2.IMWRITE_JPEG_QUALITY), 72])
+                if encoded_ok:
+                    with state.lock:
+                        state.raw_frame = frame
+                        state.jpeg_bytes = buf.tobytes()
+                        state.fps = cur_fps
+            else:
                 with state.lock:
-                    state.raw_frame = frame
-                    state.jpeg_bytes = buf.tobytes()
                     state.fps = cur_fps
     finally:
         cap.release()
