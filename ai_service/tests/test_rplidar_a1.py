@@ -8,6 +8,7 @@ from sentinel_ai.rplidar_a1 import (
     LidarSample,
     angular_distance_deg,
     parse_scan_node,
+    parse_scan_stream,
     sector_median_distance_m,
 )
 
@@ -46,6 +47,23 @@ def test_parse_scan_node_valid_roundtrip() -> None:
 )
 def test_parse_scan_node_rejects_invalid_framing(bad_raw: bytes) -> None:
     assert parse_scan_node(bad_raw) is None
+
+
+def test_parse_scan_stream_resyncs_and_keeps_partial_tail() -> None:
+    # Arrange: junk byte + 2 valid nodes + 3-byte partial node
+    n1 = _encode_node(True, 40, 10.0, 1.00)
+    n2 = _encode_node(False, 41, 11.0, 1.10)
+    partial = _encode_node(False, 42, 12.0, 1.20)[:3]
+    buf = bytearray(b"\x00" + n1 + n2 + partial)
+
+    # Act
+    samples = parse_scan_stream(buf)
+
+    # Assert
+    assert len(samples) == 2
+    assert samples[0].distance_m == pytest.approx(1.00, abs=0.001)
+    assert samples[1].angle_deg == pytest.approx(11.0, abs=0.02)
+    assert bytes(buf) == partial
 
 
 def test_angular_distance_wraps_around_zero() -> None:

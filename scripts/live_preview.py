@@ -641,6 +641,8 @@ class PreviewState:
         self.radar_pts: list[tuple[float, float, int]] = []
         # (t_rel_s, raw_pan_err_deg | None, kf_pan_err_deg | None, pan_deg)
         self.trace: deque[tuple[float, float | None, float | None, float]] = deque(maxlen=140)
+        self.stream_clients: int = 0
+        self.last_api_poll: float = 0.0
         self.stop_event = threading.Event()
 
     def connect_mcu(self, port: str, baudrate: int = 115200) -> None:
@@ -902,6 +904,17 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
 
     try:
         while not state.stop_event.is_set():
+            # Idle fast-path: nobody tracking or watching -> grab() keeps the V4L2 queue
+            # fresh but skips MJPEG decode, overlay and JPEG encode (zero cost to tracking).
+            with state.lock:
+                viewers = state.stream_clients
+                ui_active = (time.monotonic() - state.last_api_poll) < 3.0
+                busy = state.face_track or time.monotonic() < state.watchdog_test_until
+            if not (busy or was_tracking or viewers > 0 or ui_active):
+                if not cap.grab():
+                    time.sleep(0.02)
+                continue
+
             ok, frame = cap.read()
             if not ok:
                 time.sleep(0.02)
@@ -922,17 +935,18 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
                 last_temp_check = now
                 t_c = read_cpu_temp_c()
                 if t_c is not None:
-                    if t_c >= 72.0:
+                    if t_c >= 67.0:
                         det_stride = 3  # 10 Hz AI + 30 Hz Kalman + 100 Hz PID
-                    elif t_c <= 65.0:
+                    elif t_c <= 62.0:
                         det_stride = 2  # 15 Hz AI + 30 Hz Kalman + 100 Hz PID
 
             frame_times.append(now)
             frame_times = [t for t in frame_times if now - t <= 1.0]
             cur_fps = float(len(frame_times))
 
-            overlay = frame.copy()
-            h, w = overlay.shape[:2]
+            will_stream = viewers > 0 and frame_idx % 2 == 0
+            overlay = frame.copy() if will_stream else frame
+            h, w = frame.shape[:2]
             _, _, cx, cy = cam.scaled(w, h)
 
             with state.lock:
@@ -944,7 +958,6 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
                 cur_pan = state.pan_deg
                 cur_tilt = state.tilt_deg
                 wd_test_active = now < state.watchdog_test_until
-                lidar_samples = list(state.lidar_samples)
                 live_q = state.kalman_q
 
             kf.set_process_noise(live_q)
@@ -1021,14 +1034,15 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
                     cmd_pan_err_deg = kf_pan_err_deg if use_kalman else raw_pan_err_deg
                     cmd_tilt_err_deg = kf_tilt_err_deg if use_kalman else raw_tilt_err_deg
 
-                    cv2.rectangle(overlay, (bx, by), (bx + bw, by + bh), (0, 220, 255), 2)
+                    if will_stream:
+                        cv2.rectangle(overlay, (bx, by), (bx + bw, by + bh), (0, 220, 255), 2)
                 elif bridged or coasting:
                     kf_pan_deg, kf_tilt_deg = float(kf.x[0]), float(kf.x[1])
                     cmd_pan_err_deg = pan_sign * (kf_pan_deg - cur_pan)
                     cmd_tilt_err_deg = tilt_sign * (kf_tilt_deg - cur_tilt)
                     trace_kf_err = cmd_pan_err_deg
                     conf = last_bbox[4] if (bridged and last_bbox is not None) else 0.0
-                    if bridged and last_bbox is not None:
+                    if will_stream and bridged and last_bbox is not None:
                         bx, by, bw, bh, _ = last_bbox
                         cv2.rectangle(overlay, (bx, by), (bx + bw, by + bh), (0, 220, 255), 2)
                 else:
@@ -1043,34 +1057,35 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
 
                 if locked:
                     cone_deg = (90.0 - cur_pan + cmd_pan_err_deg) % 360.0
-                    u_kf, v_kf = cam.bearing_rad_to_pixel(
-                        math.radians(cmd_pan_err_deg), math.radians(cmd_tilt_err_deg), w, h
-                    )
-                    pt_kf = (round(max(0, min(w - 1, u_kf))), round(max(0, min(h - 1, v_kf))))
-                    cv2.circle(overlay, pt_kf, 9, (60, 255, 100), 2, cv2.LINE_AA)
-                    cv2.line(overlay, (round(cx), round(cy)), pt_kf, (60, 255, 100), 1, cv2.LINE_AA)
-
-                    vx_deg, vy_deg = kf.velocity_deg_s
-                    if use_kalman and (abs(vx_deg) > 1.5 or abs(vy_deg) > 1.5):
-                        u_vel = pt_kf[0] + round(pan_sign * vx_deg * 1.4)
-                        v_vel = pt_kf[1] + round(tilt_sign * vy_deg * 1.4)
-                        cv2.arrowedLine(
-                            overlay,
-                            pt_kf,
-                            (max(0, min(w - 1, u_vel)), max(0, min(h - 1, v_vel))),
-                            (60, 255, 100),
-                            2,
-                            tipLength=0.3,
+                    if will_stream:
+                        u_kf, v_kf = cam.bearing_rad_to_pixel(
+                            math.radians(cmd_pan_err_deg), math.radians(cmd_tilt_err_deg), w, h
                         )
+                        pt_kf = (round(max(0, min(w - 1, u_kf))), round(max(0, min(h - 1, v_kf))))
+                        cv2.circle(overlay, pt_kf, 9, (60, 255, 100), 2, cv2.LINE_AA)
+                        cv2.line(overlay, (round(cx), round(cy)), pt_kf, (60, 255, 100), 1, cv2.LINE_AA)
 
-                    tag = "COASTING (KF)" if coasting else f"FACE {conf:.2f}"
-                    if ransac_live is not None:
-                        tag += f" | Z={ransac_live.depth_m:.2f}m ({ransac_live.inliers}/{ransac_live.total})"
-                    tag_x = max(6, min(w - 220, pt_kf[0] - 50))
-                    tag_y = max(44, pt_kf[1] - 16)
-                    cv2.putText(
-                        overlay, tag, (tag_x, tag_y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 230, 80), 2, cv2.LINE_AA
-                    )
+                        vx_deg, vy_deg = kf.velocity_deg_s
+                        if use_kalman and (abs(vx_deg) > 1.5 or abs(vy_deg) > 1.5):
+                            u_vel = pt_kf[0] + round(pan_sign * vx_deg * 1.4)
+                            v_vel = pt_kf[1] + round(tilt_sign * vy_deg * 1.4)
+                            cv2.arrowedLine(
+                                overlay,
+                                pt_kf,
+                                (max(0, min(w - 1, u_vel)), max(0, min(h - 1, v_vel))),
+                                (60, 255, 100),
+                                2,
+                                tipLength=0.3,
+                            )
+
+                        tag = "COASTING (KF)" if coasting else f"FACE {conf:.2f}"
+                        if ransac_live is not None:
+                            tag += f" | Z={ransac_live.depth_m:.2f}m ({ransac_live.inliers}/{ransac_live.total})"
+                        tag_x = max(6, min(w - 220, pt_kf[0] - 50))
+                        tag_y = max(44, pt_kf[1] - 16)
+                        cv2.putText(
+                            overlay, tag, (tag_x, tag_y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 230, 80), 2, cv2.LINE_AA
+                        )
 
                     send_pan_rad = 0.0 if abs(cmd_pan_err_deg) < 0.7 else math.radians(cmd_pan_err_deg)
                     send_tilt_rad = 0.0 if abs(cmd_tilt_err_deg) < 0.7 else math.radians(cmd_tilt_err_deg)
@@ -1093,6 +1108,8 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
             # Update RANSAC + 2D radar at 10 Hz (matches RPLIDAR scan rate & browser poll)
             if now - last_radar_update >= 0.10:
                 last_radar_update = now
+                with state.lock:
+                    lidar_samples = list(state.lidar_samples)
                 ransac_live = ransac_sector_depth_m(lidar_samples, center_deg=cone_deg, half_width_deg=8.0)
                 radar_pts = classify_lidar_radar_points(
                     lidar_samples, center_deg=cone_deg, ransac=ransac_live, half_width_deg=8.0
@@ -1111,8 +1128,8 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
                 state.kf_vx_deg_s = vx_now if kf.initialized else 0.0
                 state.trace.append((round(now - state._t0, 3), trace_raw_err, trace_kf_err, cur_pan_latest))
 
-            # Encode browser MJPEG at 15 FPS (every 2nd frame) while tracking runs full 30 Hz
-            if frame_idx % 2 == 0:
+            # Encode browser MJPEG at 15 FPS (every 2nd frame) only while someone is watching
+            if will_stream:
                 cv2.drawMarker(
                     overlay,
                     (round(cx), round(cy)),
@@ -1173,10 +1190,10 @@ def lidar_worker(state: PreviewState, port: str) -> None:
     pts = 0
     try:
         while not state.stop_event.is_set():
-            sample = reader.read_sample()
-            if sample is None:
+            batch = reader.read_samples()
+            if not batch:
                 continue
-            pts += 1
+            pts += len(batch)
             now = time.monotonic()
             if now - window_start >= 0.2:
                 recent = reader.recent_samples()
@@ -1217,6 +1234,7 @@ def make_handler(state: PreviewState) -> type[BaseHTTPRequestHandler]:
 
             if parsed.path == "/status":
                 with state.lock:
+                    state.last_api_poll = time.monotonic()
                     payload: dict[str, object] = {
                         "fps": state.fps,
                         "focus": state.focus,
@@ -1258,6 +1276,8 @@ def make_handler(state: PreviewState) -> type[BaseHTTPRequestHandler]:
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
                 self.end_headers()
+                with state.lock:
+                    state.stream_clients += 1
                 try:
                     while not state.stop_event.is_set():
                         with state.lock:
@@ -1275,6 +1295,9 @@ def make_handler(state: PreviewState) -> type[BaseHTTPRequestHandler]:
                         time.sleep(0.033)
                 except (BrokenPipeError, ConnectionResetError):
                     return
+                finally:
+                    with state.lock:
+                        state.stream_clients = max(0, state.stream_clients - 1)
                 return
 
             self.send_error(HTTPStatus.NOT_FOUND)

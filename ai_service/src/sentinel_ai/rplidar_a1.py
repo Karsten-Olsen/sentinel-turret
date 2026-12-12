@@ -49,6 +49,26 @@ def parse_scan_node(raw: bytes) -> LidarSample | None:
     )
 
 
+def parse_scan_stream(buf: bytearray) -> list[LidarSample]:
+    """Parse all complete 5-byte scan nodes from a mutable RX buffer.
+
+    Consumed bytes are removed from ``buf``; an incomplete trailing node is kept.
+    On a framing error, one byte is dropped to resynchronize (same policy as read_sample).
+    """
+    samples: list[LidarSample] = []
+    idx = 0
+    n = len(buf)
+    while idx + NODE_LEN <= n:
+        sample = parse_scan_node(bytes(buf[idx : idx + NODE_LEN]))
+        if sample is None:
+            idx += 1
+            continue
+        samples.append(sample)
+        idx += NODE_LEN
+    del buf[:idx]
+    return samples
+
+
 def angular_distance_deg(a: float, b: float) -> float:
     """Smallest signed-magnitude circular difference in degrees in [0, 180]."""
     diff = abs((a - b) % 360.0)
@@ -85,6 +105,7 @@ class RplidarReader:
         self.timeout_s = timeout_s
         self._ser = None
         self._recent: deque[LidarSample] = deque(maxlen=400)
+        self._rx_buf = bytearray()
 
     def open(self) -> None:
         import serial  # type: ignore[import-untyped]
@@ -119,6 +140,22 @@ class RplidarReader:
             return None
         self._recent.append(sample)
         return sample
+
+    def read_samples(self) -> list[LidarSample]:
+        """Bulk-read all waiting bytes and parse every complete node (one syscall per batch).
+
+        Blocks for up to one node if nothing is waiting, so callers never busy-spin.
+        """
+        if self._ser is None:
+            raise RuntimeError("RplidarReader is not open")
+        waiting = getattr(self._ser, "in_waiting", 0)
+        chunk = self._ser.read(waiting if waiting > 0 else NODE_LEN)
+        if not chunk:
+            return []
+        self._rx_buf.extend(chunk)
+        samples = parse_scan_stream(self._rx_buf)
+        self._recent.extend(samples)
+        return samples
 
     def recent_samples(self) -> list[LidarSample]:
         return list(self._recent)
