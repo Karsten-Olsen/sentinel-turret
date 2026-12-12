@@ -30,6 +30,12 @@ __pycache__/
 .pioenvs/
 .piolibdeps/
 
+# Large vendor reference CAD (keep local, do not bloat Git)
+hardware/cad/reference/*.step
+hardware/cad/reference/*.STEP
+hardware/cad/reference/*.stp
+hardware/cad/reference/*.STP
+
 # Data, Weights & Raw Recordings (keep repo fast)
 data/raw/
 data/runs/

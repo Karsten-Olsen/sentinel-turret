@@ -60,6 +60,7 @@ HTML_PAGE = """<!DOCTYPE html>
     h1 { font-size: 17px; margin: 0 0 10px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
     .badge { font-size: 12px; background: #1e293b; border: 1px solid #334155; padding: 4px 10px; border-radius: 999px; }
     .badge.warn { background: #7f1d1d; border-color: #ef4444; color: #fecaca; }
+    .badge.mid { background: #78350f; border-color: #f59e0b; color: #fde68a; }
     .badge.ok { background: #14532d; border-color: #22c55e; color: #bbf7d0; }
     .grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(330px, 0.95fr); gap: 12px; align-items: start; }
     @media (max-width: 960px) { .grid { grid-template-columns: 1fr; } }
@@ -152,6 +153,7 @@ HTML_PAGE = """<!DOCTYPE html>
               <span id="focusVal" class="mono">__FOCUS__</span>
             </label>
             <span id="aiBadge" class="badge mono">AI: ...</span>
+            <span id="tempBadge" class="badge mono">CPU: ...</span>
           </div>
         </div>
       </div>
@@ -475,13 +477,22 @@ HTML_PAGE = """<!DOCTYPE html>
         const z = d.target_depth_m !== null
           ? `${d.target_depth_m.toFixed(2)} m (RANSAC)`
           : (d.lidar_front_m !== null ? `${d.lidar_front_m.toFixed(2)} m` : 'n/a');
+        const tStr = d.cpu_temp_c !== null ? ` | CPU: ${d.cpu_temp_c.toFixed(1)}°C` : '';
         document.getElementById('telemetry').textContent =
-          `FPS: ${d.fps.toFixed(1)} | AI: ${d.ai_p50_ms.toFixed(1)} ms | Z: ${z} (${d.lidar_pts_s} pts/s)`;
+          `FPS: ${d.fps.toFixed(1)} | AI: ${d.ai_p50_ms.toFixed(1)} ms | Z: ${z} (${d.lidar_pts_s} pts/s)${tStr}`;
         document.getElementById('mcuStatus').textContent =
           d.mcu_connected ? `MCU: P${d.pan_deg.toFixed(1)}° T${d.tilt_deg.toFixed(1)}°` : 'MCU: disconnected';
         const aiEl = document.getElementById('aiBadge');
         aiEl.textContent = `${d.detector_name} | conf=${d.mean_conf.toFixed(2)}` + (d.drift_alert ? ' | DRIFT!' : '');
         aiEl.className = 'badge mono ' + (d.drift_alert ? 'warn' : 'ok');
+        const tempEl = document.getElementById('tempBadge');
+        if (d.cpu_temp_c !== null) {
+          tempEl.textContent = `CPU: ${d.cpu_temp_c.toFixed(1)}°C` + (d.cpu_temp_c >= 75 ? ' HOT!' : '');
+          tempEl.className = 'badge mono ' + (d.cpu_temp_c >= 75 ? 'warn' : (d.cpu_temp_c >= 65 ? 'mid' : 'ok'));
+        } else {
+          tempEl.textContent = 'CPU: n/a';
+          tempEl.className = 'badge mono';
+        }
         syncTrackUi(d.face_track, d.face_locked, d.watchdog_tripped);
         if (d.face_track || d.watchdog_tripped) {
           document.getElementById('panSlider').value = Math.round(d.pan_deg);
@@ -521,6 +532,15 @@ YUNET_FP32_URL = (
     "https://github.com/opencv/opencv_zoo/raw/main/models/"
     "face_detection_yunet/face_detection_yunet_2023mar.onnx"
 )
+
+
+def read_cpu_temp_c() -> float | None:
+    """Read Raspberry Pi 5 SoC die temperature in Celsius from Linux sysfs."""
+    thermal = Path("/sys/class/thermal/thermal_zone0/temp")
+    try:
+        return round(int(thermal.read_text(encoding="ascii").strip()) / 1000.0, 1)
+    except (OSError, ValueError):
+        return None
 
 
 def apply_v4l2_controls(device: str, focus_absolute: int) -> None:
@@ -1184,6 +1204,7 @@ def make_handler(state: PreviewState) -> type[BaseHTTPRequestHandler]:
                         "ai_p50_ms": state.ai_p50_ms,
                         "mean_conf": state.mean_conf,
                         "drift_alert": state.drift_alert,
+                        "cpu_temp_c": read_cpu_temp_c(),
                     }
                 self._send_json(payload)
                 return
