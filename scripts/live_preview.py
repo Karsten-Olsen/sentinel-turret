@@ -1177,35 +1177,62 @@ def camera_worker(state: PreviewState, width: int, height: int, fps: int) -> Non
         cap.release()
 
 
-def lidar_worker(state: PreviewState, port: str) -> None:
-    try:
-        reader = RplidarReader(port)
-        reader.open()
-    except (ImportError, OSError, RuntimeError) as exc:
-        print(f"[lidar] Disabled ({exc})", file=sys.stderr)
-        return
+def _resolve_lidar_port(preferred: str) -> str | None:
+    if Path(preferred).exists():
+        return preferred
+    by_id = Path("/dev/serial/by-id")
+    if by_id.exists():
+        for cand in sorted(by_id.glob("*CP210*")):
+            return str(cand)
+    for dev in ("/dev/ttyUSB0", "/dev/ttyUSB1"):
+        if Path(dev).exists():
+            return dev
+    return None
 
-    print(f"[lidar] Streaming RPLIDAR A1 on {port}")
-    window_start = time.monotonic()
-    pts = 0
-    try:
-        while not state.stop_event.is_set():
-            batch = reader.read_samples()
-            if not batch:
-                continue
-            pts += len(batch)
-            now = time.monotonic()
-            if now - window_start >= 0.2:
-                recent = reader.recent_samples()
-                front = sector_median_distance_m(recent, center_deg=0.0)
-                with state.lock:
-                    state.lidar_samples = recent
-                    state.lidar_front_m = front
-                    state.lidar_pts_s = int(pts / (now - window_start))
-                pts = 0
-                window_start = now
-    finally:
-        reader.close()
+
+def lidar_worker(state: PreviewState, port: str) -> None:
+    while not state.stop_event.is_set():
+        dev = _resolve_lidar_port(port)
+        if dev is None:
+            time.sleep(1.5)
+            continue
+        reader = RplidarReader(dev)
+        try:
+            reader.open()
+        except ImportError as exc:
+            print(f"[lidar] Disabled ({exc})", file=sys.stderr)
+            return
+        except (OSError, RuntimeError) as exc:
+            print(f"[lidar] Open failed on {dev} ({exc}); retrying in 1.5s...", file=sys.stderr)
+            time.sleep(1.5)
+            continue
+
+        print(f"[lidar] Streaming RPLIDAR A1 on {dev}")
+        window_start = time.monotonic()
+        pts = 0
+        try:
+            while not state.stop_event.is_set():
+                batch = reader.read_samples()
+                if not batch:
+                    continue
+                pts += len(batch)
+                now = time.monotonic()
+                if now - window_start >= 0.2:
+                    recent = reader.recent_samples()
+                    front = sector_median_distance_m(recent, center_deg=0.0)
+                    with state.lock:
+                        state.lidar_samples = recent
+                        state.lidar_front_m = front
+                        state.lidar_pts_s = int(pts / (now - window_start))
+                    pts = 0
+                    window_start = now
+        except (OSError, RuntimeError) as exc:
+            print(f"[lidar] USB hiccup on {dev} ({exc}); reconnecting...", file=sys.stderr)
+            with state.lock:
+                state.lidar_pts_s = 0
+        finally:
+            reader.close()
+        time.sleep(1.5)
 
 
 def make_handler(state: PreviewState) -> type[BaseHTTPRequestHandler]:
