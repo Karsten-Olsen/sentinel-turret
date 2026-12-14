@@ -30,6 +30,13 @@ __pycache__/
 .pioenvs/
 .piolibdeps/
 
+# Local workflow, study notes & unused stubs (keep local, do not publish)
+.agents/
+AGENTS.md
+docs/anki/
+docs/course-mapping.md
+docker/
+
 # Large vendor reference CAD (keep local, do not bloat Git)
 hardware/cad/reference/*.step
 hardware/cad/reference/*.STEP
