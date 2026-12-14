@@ -115,3 +115,7 @@ cd ai_service && source .venv/bin/activate
 python ../scripts/live_preview.py
 ```
 Then open `http://<pi-ip>:8000`.
+
+---
+
+*Development note: Mechanical CAD, electronics integration, camera calibration, and hardware-in-the-loop benchmarking were carried out on the physical rig; AI coding tools were used to accelerate boilerplate, test scaffolding, and visualization scripts, with all algorithms and safety limits verified empirically on hardware.*
