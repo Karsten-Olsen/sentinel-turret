@@ -77,6 +77,8 @@ HTML_PAGE = """<!DOCTYPE html>
     button.track-on:hover { background: #15803d; }
     button.danger { background: #b91c1c; }
     button.danger:hover { background: #991b1b; }
+    button.demo-on { background: #7c3aed; }
+    button.demo-on:hover { background: #6d28d9; }
     button.preset { background: #1e293b; border: 1px solid #3b4f70; color: #cbd5e1; padding: 5px 9px; font-size: 11.5px; }
     button.preset:hover { background: #334155; color: #fff; }
     select { background: #0f172a; color: #e2e8f0; border: 1px solid #475569; border-radius: 6px; padding: 5px 8px; font-size: 12.5px; }
@@ -125,6 +127,7 @@ HTML_PAGE = """<!DOCTYPE html>
         <div class="card">
           <div class="controls">
             <button type="button" onclick="homeServos()">HOME (90°, 90°)</button>
+            <button id="demoBtn" type="button" onclick="toggleDemoSweep()">Demo Sweep (10s)</button>
             <label>
               Pan:
               <input id="panSlider" type="range" min="20" max="160" step="1" value="90" style="width:120px"
@@ -283,6 +286,16 @@ HTML_PAGE = """<!DOCTYPE html>
       const r = await fetch('/watchdog_test', { method: 'POST' });
       const d = await r.json();
       document.getElementById('trackStatus').textContent = d.message;
+    }
+    async function toggleDemoSweep() {
+      const r = await fetch('/demo_sweep', { method: 'POST' });
+      const d = await r.json();
+      syncDemoUi(d.demo_active);
+    }
+    function syncDemoUi(active) {
+      const btn = document.getElementById('demoBtn');
+      btn.textContent = active ? 'Stop Sweep' : 'Demo Sweep (10s)';
+      btn.className = active ? 'demo-on' : '';
     }
     function syncTrackUi(enabled, locked, wd) {
       faceTrackOn = enabled;
@@ -494,7 +507,8 @@ HTML_PAGE = """<!DOCTYPE html>
           tempEl.className = 'badge mono';
         }
         syncTrackUi(d.face_track, d.face_locked, d.watchdog_tripped);
-        if (d.face_track || d.watchdog_tripped) {
+        syncDemoUi(d.demo_active);
+        if (d.face_track || d.watchdog_tripped || d.demo_active) {
           document.getElementById('panSlider').value = Math.round(d.pan_deg);
           document.getElementById('tiltSlider').value = Math.round(d.tilt_deg);
           document.getElementById('panVal').textContent = Math.round(d.pan_deg) + '°';
@@ -607,6 +621,9 @@ class PreviewState:
         self.tilt_deg: float = 90.0
         self.watchdog_tripped: bool = False
         self.watchdog_test_until: float = 0.0
+        self.demo_active: bool = False
+        self._demo_cancel = threading.Event()
+        self._demo_thread: threading.Thread | None = None
 
         self.face_track: bool = False
         self.face_locked: bool = False
@@ -757,7 +774,72 @@ class PreviewState:
             self.watchdog_test_until = 0.0
         return True
 
+    def stop_demo_sweep(self) -> None:
+        self._demo_cancel.set()
+        with self.lock:
+            self.demo_active = False
+
+    def start_demo_sweep(self) -> bool:
+        """Run a 10-second 50 Hz cosine-eased sentry scan + figure-8 showcase for GIF capture."""
+        with self.lock:
+            if self.demo_active:
+                self._demo_cancel.set()
+                self.demo_active = False
+                return False
+            self.face_track = False
+            self.face_locked = False
+            self.watchdog_test_until = 0.0
+            self.demo_active = True
+            p0, t0 = self.pan_deg, self.tilt_deg
+        self._demo_cancel.clear()
+
+        def _ramp(u: float, edge: float = 0.15) -> float:
+            if u < edge:
+                return 0.5 - 0.5 * math.cos(math.pi * (u / edge))
+            if u > 1.0 - edge:
+                return 0.5 - 0.5 * math.cos(math.pi * ((1.0 - u) / edge))
+            return 1.0
+
+        def _worker() -> None:
+            t_start = time.monotonic()
+            total_s = 10.0
+            try:
+                while not self.stop_event.is_set() and not self._demo_cancel.is_set():
+                    elapsed = time.monotonic() - t_start
+                    if elapsed >= total_s:
+                        self.send_servo(90.0, 90.0)
+                        break
+                    if elapsed < 1.0:
+                        # Phase 1 (1s): smooth cosine ease to HOME (90, 90)
+                        s = 0.5 - 0.5 * math.cos(math.pi * elapsed)
+                        pan = p0 + (90.0 - p0) * s
+                        tilt = t0 + (90.0 - t0) * s
+                    elif elapsed < 5.0:
+                        # Phase 2 (4s): wide smooth horizontal sentry scan + subtle nod
+                        u = (elapsed - 1.0) / 4.0
+                        env = _ramp(u)
+                        pan = 90.0 + 40.0 * math.sin(2.0 * math.pi * u) * env
+                        tilt = 90.0 - 8.0 * math.sin(2.0 * math.pi * u) * env
+                    elif elapsed < 9.5:
+                        # Phase 3 (4.5s): fluid 2-axis figure-8 (Lissajous)
+                        u = (elapsed - 5.0) / 4.5
+                        env = _ramp(u)
+                        pan = 90.0 + 34.0 * math.sin(2.0 * math.pi * u) * env
+                        tilt = 90.0 + 18.0 * math.sin(4.0 * math.pi * u) * env
+                    else:
+                        pan, tilt = 90.0, 90.0
+                    self.send_servo(pan, tilt)
+                    time.sleep(0.02)  # 50 Hz matches exact MG90S servo PWM period
+            finally:
+                with self.lock:
+                    self.demo_active = False
+
+        self._demo_thread = threading.Thread(target=_worker, daemon=True)
+        self._demo_thread.start()
+        return True
+
     def close_mcu(self) -> None:
+        self.stop_demo_sweep()
         with self.mcu_lock:
             if self.mcu_ser is not None:
                 with contextlib.suppress(OSError):
@@ -1274,6 +1356,7 @@ def make_handler(state: PreviewState) -> type[BaseHTTPRequestHandler]:
                         "tilt_deg": state.tilt_deg,
                         "face_track": state.face_track,
                         "face_locked": state.face_locked,
+                        "demo_active": state.demo_active,
                         "watchdog_tripped": state.watchdog_tripped,
                         "detector_name": state.detector_name,
                         "ai_p50_ms": state.ai_p50_ms,
@@ -1371,6 +1454,7 @@ def make_handler(state: PreviewState) -> type[BaseHTTPRequestHandler]:
                 qs = parse_qs(parsed.query)
                 pan_req = float(qs.get("pan", [str(state.pan_deg)])[0])
                 tilt_req = float(qs.get("tilt", [str(state.tilt_deg)])[0])
+                state.stop_demo_sweep()
                 with state.lock:
                     state.watchdog_test_until = 0.0
                 ok, pan, tilt = state.send_servo(pan_req, tilt_req)
@@ -1378,6 +1462,7 @@ def make_handler(state: PreviewState) -> type[BaseHTTPRequestHandler]:
                 return
 
             if parsed.path == "/home":
+                state.stop_demo_sweep()
                 with state.lock:
                     state.face_track = False
                     state.face_locked = False
@@ -1386,9 +1471,16 @@ def make_handler(state: PreviewState) -> type[BaseHTTPRequestHandler]:
                 self._send_json({"connected": ok, "pan": 90.0, "tilt": 90.0})
                 return
 
+            if parsed.path == "/demo_sweep":
+                active = state.start_demo_sweep()
+                self._send_json({"demo_active": active})
+                return
+
             if parsed.path == "/track":
                 qs = parse_qs(parsed.query)
                 en = qs.get("enable", ["0"])[0] == "1"
+                if en:
+                    state.stop_demo_sweep()
                 fp = qs.get("flip_pan", ["0"])[0] == "1"
                 ft = qs.get("flip_tilt", ["0"])[0] == "1"
                 kf = qs.get("kalman", ["1"])[0] == "1"
@@ -1410,6 +1502,7 @@ def make_handler(state: PreviewState) -> type[BaseHTTPRequestHandler]:
                 return
 
             if parsed.path == "/watchdog_test":
+                state.stop_demo_sweep()
                 state.send_closed_loop(0.0, 0.0, MODE_PID)
                 with state.lock:
                     state.face_track = False
