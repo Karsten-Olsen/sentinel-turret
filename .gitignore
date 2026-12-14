@@ -43,6 +43,8 @@ data/runs/
 *.pt
 *.pth
 *.mp4
+*.mov
+*.MOV
 *.avi
 *.bag
 !assets/*.gif
